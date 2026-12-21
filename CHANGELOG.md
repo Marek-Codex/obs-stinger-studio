@@ -2,6 +2,13 @@
 
 All notable changes to **OBS Stinger Studio** are documented in this file.
 
+## [1.2.1] — 2026-12-21
+
+### Fixed
+- **Apply to OBS reverting to default stinger:** Opening the editor via *Properties for 'Stinger Studio'* left OBS's empty Properties dialog open behind it; closing/canceling that window later triggered OBS's `oldSettings` rollback and wiped `recipe_json` back to `{}`. The plugin now cleanly accepts the matching Properties dialog before opening the editor and on apply.
+- **Settings persistence & immediate save:** `stinger_apply_recipe_to_source` now applies a fresh `obs_data_t` patch, logs the applied style and duration, verifies read-back, and calls `obs_frontend_save()` immediately so changes persist to the scene collection right away.
+- **Integer slider JSON serialization:** Integer controls (`layers`, `hold_ms`) now serialize as exact JSON integers instead of floats.
+
 ## [1.2.0] — 2026-12-21
 
 ### Changed

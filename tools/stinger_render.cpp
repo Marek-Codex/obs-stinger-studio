@@ -288,6 +288,25 @@ int ui_check()
                     recipe().value("hold_ms").toInt() < recipe().value("recommended_duration_ms").toInt() / 2;
         }
         expect(sane, "Surprise me always changes the style and keeps my tagline");
+
+        // Regression test: applying a non-default recipe to the transition source persists cleanly.
+        if (!obs_source_get_display_name(STINGER_SOURCE_ID))
+            stinger_register_transition();
+        obs_source_t *tr = obs_source_create_private(STINGER_SOURCE_ID, "apply_test", nullptr);
+        window.load_preset("shatter_strike");
+        const std::string applied_json = window.recipe_json();
+        stinger_apply_recipe_to_source(tr, applied_json);
+        obs_data_t *tr_settings = obs_source_get_settings(tr);
+        const char *stored = tr_settings ? obs_data_get_string(tr_settings, "recipe_json") : "";
+        const QJsonObject readback = QJsonDocument::fromJson(QByteArray::fromStdString(stinger_get_source_recipe_json(tr))).object();
+        const QJsonObject raw_readback = QJsonDocument::fromJson(QByteArray(stored)).object();
+        expect(readback.value("style") == "shatter_glass" && raw_readback.value("style") == "shatter_glass",
+               "applying a non-default recipe persists to transition settings");
+        if (tr_settings)
+            obs_data_release(tr_settings);
+        if (tr)
+            obs_source_release(tr);
+
         window.close_without_asking();
         expect(!window.isVisible(), "the window closes");
     }

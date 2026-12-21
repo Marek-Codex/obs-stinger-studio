@@ -6,12 +6,15 @@
 #include <obs-frontend-api.h>
 #include <util/platform.h>
 
+#include <QApplication>
 #include <QColor>
+#include <QDialog>
 #include <QFont>
 #include <QFontMetrics>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPainter>
+#include <QTimer>
 
 #include <algorithm>
 #include <atomic>
@@ -334,7 +337,19 @@ static void stinger_transition_stop(void *data)
 static bool on_open_editor_clicked(obs_properties_t *, obs_property_t *, void *data)
 {
     auto *ctx = static_cast<StingerContext *>(data);
-    stinger_open_studio_editor(ctx ? ctx->source : nullptr);
+    obs_source_t *src = (ctx && ctx->source) ? obs_source_get_ref(ctx->source) : nullptr;
+    if (!qApp) {
+        stinger_open_studio_editor(src);
+        if (src)
+            obs_source_release(src);
+        return false;
+    }
+    QTimer::singleShot(0, qApp, [src]() {
+        stinger_accept_open_properties_dialogs(src);
+        stinger_open_studio_editor(src);
+        if (src)
+            obs_source_release(src);
+    });
     return false;
 }
 
@@ -418,17 +433,45 @@ std::string stinger_get_source_recipe_json(obs_source_t *transition)
     return out;
 }
 
+void stinger_accept_open_properties_dialogs(obs_source_t *transition)
+{
+    if (!qApp)
+        return;
+    const QString name =
+        transition ? QString::fromUtf8(obs_source_get_name(transition) ? obs_source_get_name(transition) : "")
+                   : QString();
+    for (QWidget *w : QApplication::topLevelWidgets()) {
+        auto *dlg = qobject_cast<QDialog *>(w);
+        if (!dlg || !dlg->isVisible())
+            continue;
+        const char *cls = dlg->metaObject()->className();
+        if (!cls || std::strcmp(cls, "StingerStudioDialog") == 0)
+            continue;
+        if (std::strstr(cls, "Properties") == nullptr)
+            continue;
+        const QString title = dlg->windowTitle();
+        if ((!name.isEmpty() && title.contains(name)) || title.contains("Stinger Studio"))
+            dlg->accept();
+    }
+}
+
 void stinger_apply_recipe_to_source(obs_source_t *transition, const std::string &recipe_json)
 {
     if (!transition)
         return;
     std::string validated = take_rust_string(stinger_validate_recipe_json(recipe_json.c_str()));
-    obs_data_t *settings = obs_source_get_settings(transition);
-    if (!settings)
-        settings = obs_data_create();
-    obs_data_set_string(settings, "recipe_json", validated.c_str());
-    obs_source_update(transition, settings);
-    obs_data_release(settings);
+    obs_data_t *patch = obs_data_create();
+    obs_data_set_string(patch, "recipe_json", validated.c_str());
+    obs_source_update(transition, patch);
+    obs_data_release(patch);
+
+    const QJsonObject obj = QJsonDocument::fromJson(QByteArray::fromStdString(validated)).object();
+    const QByteArray style = obj.value("style").toString().toUtf8();
+    const uint32_t dur_ms = static_cast<uint32_t>(
+        std::clamp(obj.value("recommended_duration_ms").toInt(1400), 300, 3000));
+    const char *name = obs_source_get_name(transition);
+    blog(LOG_INFO, "[obs-stinger-studio] Applied '%s' (%u ms) to transition '%s'", style.constData(),
+         dur_ms, name ? name : "");
 }
 
 void stinger_register_transition()

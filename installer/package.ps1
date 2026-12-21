@@ -6,7 +6,7 @@
 param()
 
 $ErrorActionPreference = "Stop"
-$Version = "1.2.0"
+$Version = "1.2.1"
 $Root = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $Root "dist"
 $StageRoot = Join-Path $DistDir "stage"

@@ -23,5 +23,9 @@ std::string stinger_effect_path();
 /// Opens the Qt6 Stinger Studio Editor (implemented in module_entry.cpp).
 void stinger_open_studio_editor(obs_source_t *focus_transition);
 
+/// Cleanly accepts any open OBS Properties dialog for this Stinger Studio transition so closing it
+/// cannot roll back newly applied settings via OBS's stale oldSettings snapshot.
+void stinger_accept_open_properties_dialogs(obs_source_t *transition);
+
 /// Registers the `plexus_stinger_studio` OBS transition source type.
 void stinger_register_transition();

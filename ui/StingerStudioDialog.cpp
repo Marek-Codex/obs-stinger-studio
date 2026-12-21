@@ -806,7 +806,7 @@ QWidget *StingerStudioDialog::add_slider(QVBoxLayout *page, const QString &key, 
     slider->set_default(position(m_defaults.value(key)));
     connect(slider, &QSlider::valueChanged, this, [this, key, scale, value, text](int v) {
         value->setText(text(v));
-        edit(key, scale == 1.0 ? static_cast<double>(v) : std::round(v * scale * 100.0) / 100.0);
+        edit(key, scale == 1.0 ? QJsonValue(v) : QJsonValue(std::round(v * scale * 100.0) / 100.0));
     });
     m_sync.push_back([this, key, slider, value, text, position]() {
         slider->setValue(position(m_recipe.value(key)));
@@ -1347,14 +1347,24 @@ bool StingerStudioDialog::apply_to_obs()
                                  "Then come back here and choose Apply to OBS. Your design stays open.");
         return false;
     }
+    stinger_accept_open_properties_dialogs(src.ptr);
     stinger_apply_recipe_to_source(src.ptr, m_json);
-    if (m_sync_duration->isChecked()) {
-        const SourceRef current(obs_frontend_get_current_transition());
-        if (current.ptr == src.ptr)
-            obs_frontend_set_transition_duration(duration_of(m_recipe));
+    const SourceRef current(obs_frontend_get_current_transition());
+    if (m_sync_duration->isChecked() && current.ptr == src.ptr)
+        obs_frontend_set_transition_duration(duration_of(m_recipe));
+    obs_frontend_save();
+
+    const QJsonObject readback = parse(stinger_get_source_recipe_json(src.ptr));
+    const bool persisted = readback.value("style") == m_recipe.value("style");
+    m_dirty = !persisted;
+    if (!persisted) {
+        set_status("Apply failed — check OBS log", "edit");
+        return false;
     }
-    m_dirty = false;
-    set_status("Applied", "good");
+    if (current.ptr == src.ptr)
+        set_status("Applied", "good");
+    else
+        set_status("Applied (select it in Scene Transitions)", "good");
     return true;
 }
 
