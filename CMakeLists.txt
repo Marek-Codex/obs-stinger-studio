@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(obs-stinger-studio VERSION 1.2.1 LANGUAGES C CXX)
+project(obs-stinger-studio VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,6 +18,7 @@ add_library(obs-stinger-studio MODULE
     ui/StingerTransition.cpp
     ui/StingerRenderer.cpp
     ui/StingerPreview.cpp
+    ui/StingerFonts.cpp
     ui/StudioWidgets.cpp
     ui/StingerStudioDialog.cpp
     ui/module_entry.cpp
@@ -45,6 +46,7 @@ target_link_libraries(obs-stinger-studio PRIVATE
     Qt6::Gui
     Qt6::Widgets
     winmm
+    winhttp
     ws2_32
     userenv
     bcrypt
@@ -66,6 +68,7 @@ add_executable(stinger_render EXCLUDE_FROM_ALL
     ui/StingerTransition.cpp
     ui/StingerRenderer.cpp
     ui/StingerPreview.cpp
+    ui/StingerFonts.cpp
     ui/StudioWidgets.cpp
     ui/StingerStudioDialog.cpp
 )

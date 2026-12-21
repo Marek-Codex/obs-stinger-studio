@@ -302,6 +302,20 @@ int ui_check()
         const QJsonObject raw_readback = QJsonDocument::fromJson(QByteArray(stored)).object();
         expect(readback.value("style") == "shatter_glass" && raw_readback.value("style") == "shatter_glass",
                "applying a non-default recipe persists to transition settings");
+
+        // Verify all 5 tagline styles render crisp non-null RGBA8888 brand images.
+        bool brand_styles_ok = true;
+        for (const char *ts : {"chrome", "solid_white", "accent", "accent_gradient", "custom"}) {
+            StingerBrandSpec spec;
+            spec.tagline = "LIVE NOW";
+            spec.tagline_style = ts;
+            spec.accent_color = "#3CA0FF";
+            spec.tagline_color = "#FF3350";
+            spec.tagline_spacing = 112.0;
+            const QImage img = stinger_build_brand_image(spec);
+            brand_styles_ok &= (!img.isNull() && img.width() > 200 && img.height() > 100);
+        }
+        expect(brand_styles_ok, "all five tagline styles render crisp brand images");
         if (tr_settings)
             obs_data_release(tr_settings);
         if (tr)

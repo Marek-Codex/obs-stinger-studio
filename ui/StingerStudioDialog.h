@@ -90,6 +90,7 @@ private:
     void step_history(QVector<QJsonObject> &from, QVector<QJsonObject> &to);
     void recipe_changed(bool sync_controls);
     void rebuild_brand();
+    void choose_tagline_font();
     void randomize();
     void mark_preset(const QString &id);
     void pick_color(const QString &key);
@@ -168,6 +169,8 @@ private:
     QWidget *m_wav_row = nullptr;
     QLineEdit *m_logo_edit = nullptr;
     QLabel *m_logo_error = nullptr;
+    QPushButton *m_font_btn = nullptr;
+    QWidget *m_tagline_color_row = nullptr;
     QCheckBox *m_sample_logo = nullptr;
     QCheckBox *m_sync_duration = nullptr;
 };

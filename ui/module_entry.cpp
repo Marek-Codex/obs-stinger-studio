@@ -60,7 +60,7 @@ bool obs_module_load(void)
     stinger_register_transition();
     stinger_shader_warmup_start(stinger_effect_path().c_str());
     obs_frontend_add_tools_menu_item("Stinger Studio", on_tools_menu_clicked, nullptr);
-    blog(LOG_INFO, "[obs-stinger-studio] Loaded Stinger Studio v1.2.1 (Tools -> Stinger Studio; Scene Transitions -> + -> Stinger Studio)");
+    blog(LOG_INFO, "[obs-stinger-studio] Loaded Stinger Studio v1.3.0 (Tools -> Stinger Studio; Scene Transitions -> + -> Stinger Studio)");
     return true;
 }
 

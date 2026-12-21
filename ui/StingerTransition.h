@@ -1,14 +1,22 @@
 #pragma once
 
+#include "StingerFonts.h"
 #include <obs-module.h>
 #include <QImage>
+#include <QJsonObject>
 #include <QString>
 #include <string>
 
 #define STINGER_SOURCE_ID "plexus_stinger_studio"
 
-/// Renders the optional logo and tagline into one RGBA8888 image, sharp enough for a 4K canvas.
+/// Extracts a `StingerBrandSpec` from a validated recipe JSON object.
+StingerBrandSpec stinger_brand_spec_from_json(const QJsonObject &obj);
+
+/// Renders the optional logo and styled tagline into one RGBA8888 image, sharp enough for a 4K canvas.
 /// Returns a null QImage if both logo_path and tagline are empty/invalid.
+QImage stinger_build_brand_image(const StingerBrandSpec &spec);
+
+/// Convenience wrapper for default font/chrome tagline rendering.
 QImage stinger_build_brand_image(const QString &logo_path, const QString &tagline);
 
 /// Reads the current sanitized recipe JSON from an OBS Stinger Studio transition source.

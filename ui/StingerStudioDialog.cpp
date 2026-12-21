@@ -639,6 +639,50 @@ QWidget *StingerStudioDialog::build_brand_page()
             tagline->setText(m_recipe.value("tagline").toString());
     });
     page.lay->addWidget(labelled_row("Tagline", tagline));
+    auto *font_row = new QWidget();
+    auto *font_lay = new QHBoxLayout(font_row);
+    font_lay->setContentsMargins(0, 0, 0, 0);
+    font_lay->setSpacing(6);
+    m_font_btn = make_button("Default (Segoe UI)");
+    m_font_btn->setAccessibleName("Tagline font");
+    m_font_btn->setToolTip("Browse 1,900+ live Google Fonts, installed Windows fonts, or local .ttf/.otf files.");
+    connect(m_font_btn, &QPushButton::clicked, this, &StingerStudioDialog::choose_tagline_font);
+    m_sync.push_back([this]() {
+        const QString fam = m_recipe.value("tagline_font").toString().trimmed();
+        const QString src = m_recipe.value("tagline_font_source").toString("system");
+        if (fam.isEmpty()) {
+            m_font_btn->setText("Default (Segoe UI)");
+        } else if (src == "google") {
+            m_font_btn->setText(fam + "  · Google");
+        } else if (src == "file") {
+            m_font_btn->setText(fam + "  · File");
+        } else {
+            m_font_btn->setText(fam);
+        }
+    });
+    font_lay->addWidget(m_font_btn, 1);
+    auto *font_reset = make_button("Reset");
+    connect(font_reset, &QPushButton::clicked, this, [this]() {
+        QJsonObject r = m_recipe;
+        r["tagline_font"] = "";
+        r["tagline_font_source"] = "system";
+        r["tagline_font_path"] = "";
+        replace_recipe(r, true);
+    });
+    font_lay->addWidget(font_reset);
+    page.lay->addWidget(labelled_row("Font", font_row));
+
+    add_choice(page.lay, "tagline_style", "Text style",
+               {"chrome", "solid_white", "accent", "accent_gradient", "custom"},
+               {"Chrome", "Solid white", "Accent", "Accent gradient", "Custom colour"});
+    m_tagline_color_row = labelled_row("Text colour", add_color("tagline_color", "Tagline"));
+    page.lay->addWidget(m_tagline_color_row);
+    m_sync.push_back([this]() {
+        m_tagline_color_row->setVisible(m_recipe.value("tagline_style").toString("chrome") == "custom");
+    });
+    add_slider(page.lay, "tagline_spacing", "Letter spacing", "Spacing between tagline characters.", 90, 145, 1.0,
+               [](int v) { return QString("%1%").arg(v); });
+
     m_sample_logo = new StudioCheck("Preview with a sample logo until I add mine");
     m_sample_logo->setToolTip("Only in this window. OBS never shows the sample.");
     m_sample_logo->setChecked(true);
@@ -914,7 +958,9 @@ void StingerStudioDialog::edit(const QString &key, const QJsonValue &value, bool
     m_recipe[key] = value;
     set_dirty(true);
     recipe_changed(sync_controls);
-    if (key == "logo_path" || key == "tagline")
+    if (key == "logo_path" || key == "tagline" || key == "tagline_font" ||
+        key == "tagline_font_source" || key == "tagline_font_path" || key == "tagline_style" ||
+        key == "tagline_color" || key == "tagline_spacing" || key == "accent_color")
         rebuild_brand();
 }
 
@@ -960,10 +1006,26 @@ void StingerStudioDialog::recipe_changed(bool sync_controls)
     m_settle_timer.start();
 }
 
+void StingerStudioDialog::choose_tagline_font()
+{
+    StingerFontDialog dlg(m_recipe.value("tagline_font").toString(),
+                          m_recipe.value("tagline_font_source").toString("system"),
+                          m_recipe.value("tagline_font_path").toString(),
+                          m_recipe.value("tagline").toString(), this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    QJsonObject r = m_recipe;
+    r["tagline_font"] = dlg.selected_family();
+    r["tagline_font_source"] = dlg.selected_source();
+    r["tagline_font_path"] = dlg.selected_path();
+    replace_recipe(r, true);
+}
+
 void StingerStudioDialog::rebuild_brand()
 {
-    const QString logo = m_recipe.value("logo_path").toString().trimmed();
-    QImage brand = stinger_build_brand_image(logo, m_recipe.value("tagline").toString());
+    const StingerBrandSpec spec = stinger_brand_spec_from_json(m_recipe);
+    const QString logo = spec.logo_path.trimmed();
+    QImage brand = stinger_build_brand_image(spec);
     m_logo_error->setVisible(!logo.isEmpty() && !QImageReader(logo).canRead());
     m_sample_logo->setVisible(brand.isNull());
     if (brand.isNull() && m_sample_logo->isChecked())
@@ -973,12 +1035,31 @@ void StingerStudioDialog::rebuild_brand()
             engine->set_brand(brand);
     }
     m_frame_stale = true;
+
+    // Auto-download uncached Google Fonts (e.g. from imported .json recipes) and hot-swap live.
+    if (!spec.tagline.trimmed().isEmpty() && spec.font_source == "google" &&
+        !spec.font_family.trimmed().isEmpty() && !stinger_is_google_font_cached(spec.font_family)) {
+        const QString wanted = spec.font_family;
+        stinger_ensure_google_font_async(
+            wanted, 700, this, [this, wanted](QString, QString cached_path, QString err) {
+                if (!err.isEmpty())
+                    return;
+                if (m_recipe.value("tagline_font_source").toString() == "google" &&
+                    m_recipe.value("tagline_font").toString().compare(wanted, Qt::CaseInsensitive) == 0) {
+                    if (m_recipe.value("tagline_font_path").toString().isEmpty())
+                        m_recipe["tagline_font_path"] = cached_path;
+                    rebuild_brand();
+                }
+            });
+    }
 }
 
-// Presets change the look, never the user's own artwork, words or sound file.
+// Presets change the look, never the user's own artwork, words, font, or sound file.
 QJsonObject StingerStudioDialog::keep_brand(QJsonObject recipe) const
 {
-    for (const char *key : {"logo_path", "tagline", "sfx_custom_wav_path"})
+    for (const char *key : {"logo_path", "tagline", "tagline_font", "tagline_font_source",
+                            "tagline_font_path", "tagline_style", "tagline_color",
+                            "tagline_spacing", "sfx_custom_wav_path"})
         recipe[key] = m_recipe.value(key);
     return recipe;
 }
