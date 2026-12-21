@@ -155,6 +155,26 @@ pub enum AudioFadeMode {
     CutAtPeak = 2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaglineFontSource {
+    #[default]
+    System = 0,
+    Google = 1,
+    File = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaglineStyle {
+    #[default]
+    Chrome = 0,
+    SolidWhite = 1,
+    Accent = 2,
+    AccentGradient = 3,
+    Custom = 4,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StingerRecipe {
@@ -187,6 +207,12 @@ pub struct StingerRecipe {
     pub logo_sheen: f32,
     pub brand_frame: BrandFrame,
     pub tagline: String,
+    pub tagline_font: String,
+    pub tagline_font_source: TaglineFontSource,
+    pub tagline_font_path: String,
+    pub tagline_style: TaglineStyle,
+    pub tagline_color: String,
+    pub tagline_spacing: f32,
     pub sfx_kind: SfxKind,
     pub sfx_custom_wav_path: String,
     pub sfx_volume_db: f32,
@@ -227,6 +253,12 @@ impl Default for StingerRecipe {
             logo_sheen: 0.65,
             brand_frame: BrandFrame::None,
             tagline: String::new(),
+            tagline_font: String::new(),
+            tagline_font_source: TaglineFontSource::System,
+            tagline_font_path: String::new(),
+            tagline_style: TaglineStyle::Chrome,
+            tagline_color: "#FFFFFF".to_string(),
+            tagline_spacing: 104.0,
             sfx_kind: SfxKind::AirWhoosh,
             sfx_custom_wav_path: String::new(),
             sfx_volume_db: -6.0,
@@ -332,6 +364,21 @@ impl StingerRecipe {
             }
             r.tagline.truncate(end);
         }
+        r.tagline_font = r.tagline_font.trim().to_string();
+        if r.tagline_font.len() > 80 {
+            let mut end = 80;
+            while !r.tagline_font.is_char_boundary(end) {
+                end -= 1;
+            }
+            r.tagline_font.truncate(end);
+        }
+        r.tagline_font_path = r.tagline_font_path.trim().to_string();
+        r.tagline_color = normalize_hex_color(&r.tagline_color, "#FFFFFF");
+        r.tagline_spacing = if r.tagline_spacing.is_finite() {
+            r.tagline_spacing.clamp(90.0, 145.0)
+        } else {
+            104.0
+        };
         r
     }
 

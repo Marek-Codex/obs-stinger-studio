@@ -11,7 +11,7 @@ pub use easing::{
 pub use presets::{builtin_presets, preset_by_id, PresetInfo};
 pub use recipe::{
     hex_to_rgba, normalize_hex_color, AudioFadeMode, BrandFrame, EasingCurve, LogoAnim, SfxKind,
-    StingerRecipe, TransitionStyle,
+    StingerRecipe, TaglineFontSource, TaglineStyle, TransitionStyle,
 };
 pub use sfx::{decode_wav_to_stereo_f32, encode_wav_pcm16, synthesize_sfx_pcm};
 
@@ -76,6 +76,48 @@ mod tests {
         assert_eq!(parsed.hold_ms, 350);
         assert!((parsed.fx_motion_blur - 0.60).abs() < 1e-5);
         assert_eq!(parsed.recommended_duration_ms, 900);
+        assert_eq!(parsed.tagline_font_source, TaglineFontSource::System);
+        assert_eq!(parsed.tagline_style, TaglineStyle::Chrome);
+        assert!((parsed.tagline_spacing - 104.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tagline_font_fields_round_trip_and_sanitize() {
+        let r = StingerRecipe {
+            tagline: "LIVE NOW".into(),
+            tagline_font: "  Orbitron  ".into(),
+            tagline_font_source: TaglineFontSource::Google,
+            tagline_font_path: "  C:/fonts/orbitron.ttf  ".into(),
+            tagline_style: TaglineStyle::AccentGradient,
+            tagline_color: "#3ca0ff".into(),
+            tagline_spacing: 122.0,
+            ..Default::default()
+        };
+        let parsed = StingerRecipe::from_json_lossy(&r.to_json());
+        assert_eq!(parsed.tagline_font, "Orbitron");
+        assert_eq!(parsed.tagline_font_source, TaglineFontSource::Google);
+        assert_eq!(parsed.tagline_font_path, "C:/fonts/orbitron.ttf");
+        assert_eq!(parsed.tagline_style, TaglineStyle::AccentGradient);
+        assert_eq!(parsed.tagline_color, "#3CA0FF");
+        assert!((parsed.tagline_spacing - 122.0).abs() < 1e-4);
+
+        let bad = StingerRecipe {
+            tagline_color: "invalid".into(),
+            tagline_spacing: 999.0,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(bad.tagline_color, "#FFFFFF");
+        assert_eq!(bad.tagline_spacing, 145.0);
+        assert_eq!(
+            StingerRecipe {
+                tagline_spacing: f32::NAN,
+                ..Default::default()
+            }
+            .sanitized()
+            .tagline_spacing,
+            104.0
+        );
     }
 
     #[test]
