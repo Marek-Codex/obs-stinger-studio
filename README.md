@@ -17,39 +17,40 @@
 
 ## Why Stinger Studio?
 
-Traditional video stingers are bulky, locked to one resolution/FPS, and force you back into After Effects every time you rebrand. **OBS Stinger Studio** renders every frame procedurally on your GPU in a single shader pass (`< 1 ms`), mixes synthesized stereo SFX in real time, and gives you a live 60 fps **Plexus Forge** editor right inside OBS.
+Traditional video stingers are bulky, locked to one resolution/FPS, and force you back into After Effects every time you rebrand. **OBS Stinger Studio** renders every frame procedurally on your GPU through a small HDR pipeline (scene, bloom, lens streaks, grade), mixes synthesized stereo SFX in real time, and gives you a live editor right inside OBS that previews with the exact same renderer.
 
-- **14 Procedural Transition Styles:** *Ribbon Slash*, *Blast Doors*, *Kinetic Chevrons*, *Cyber Tear*, *Liquid Wave*, *Geometric Iris*, *Venetian Slats*, *Whip Pan + Blur*, *Pixel Mosaic*, *Grunge Matte*, *Shatter Glass*, *CRT Power Off*, *Ink Bloom*, and *Radial Radar*.
+- **14 Procedural Transition Styles:** *Ribbon Slash*, *Blast Doors*, *Kinetic Chevrons*, *Cyber Tear*, *Liquid Wave*, *Geometric Iris*, *Venetian Slats*, *Whip Pan*, *Pixel Mosaic*, *Dry Brush*, *Shatter Glass*, *CRT Power Off*, *Ink Bloom*, and *Radial Radar*.
 - **True 3-Phase Timing (`In → Hold → Out`):** Up to **`3000 ms`** total duration with configurable **`0–1000 ms` Logo Hold / Hang Time** so emblems stay crystal-clear over the invisible cut.
-- **8 Stackable Visual FX Modifiers:** Combine **Glitch & Tear**, **VHS Distortion**, **Chromatic RGB Split**, **Grunge Grain & Vignette**, **Edge Glow / Cut Flash**, **Anamorphic Lens Flare**, **Tech Halftone Grid**, and **Ember Sparks** in one GPU pass.
+- **10 Stackable Effects:** **Motion Blur**, **Camera Punch**, **Glow**, **Lens Streaks**, **Sparks and Dust**, **Colour Fringing**, **Film Grain**, **Halftone**, **Glitch**, and **VHS**.
+- **Studio Editor:** Presets and styles as thumbnails that play on hover, a timeline with draggable hold and cut plus the sound's waveform, preview between your own OBS scenes, slow motion, palettes, undo/redo and **Surprise me**.
 - **Animated Logo, Frames & Metallic Sheen:** PNG logo + tagline with 7 animations, 5 procedural **Emblem Frames** (*Minimal Line*, *Tech Brackets*, *Glow Halo*, *Pulse Ring*), and a diagonal **metallic light sheen** sweeping during the Hold plateau.
 - **Built-in Procedural SFX Synth (or Custom `.wav`):** 9 stereo effects (*Air Whoosh*, *Sub Impact*, *Cyber Zap*, *VHS Static*, *Shutter Clack*, *Grunge Rumble*, *Soft Swish*, *CRT Zap*, *Glass Shatter*) synced directly to `hold_start` / `cut_point` / `hold_end`.
 - **14 Curated Presets + Shareable `.json`:** Tiny 1 KB preset files, zero bloat (`Qt6::Core/Gui/Widgets` only — zero `Qt6Svg.dll`).
 
 ## Quick Start
 
-1. **Install:** Download **`obs-stinger-studio-1.1.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/obs-stinger-studio/releases), close OBS Studio, and run it *(or extract the portable zip to `C:\ProgramData\obs-studio\plugins\`)*.
+1. **Install:** Download **the latest `obs-stinger-studio-…-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/obs-stinger-studio/releases), close OBS Studio, and run it *(or extract the portable zip to `C:\ProgramData\obs-studio\plugins\`)*.
 2. **Add a Transition:** In OBS Studio's **Scene Transitions** dock, click **`+`** → **`Stinger Studio`**.
 3. **Design It:** Click **`Open Stinger Studio Editor...`** in its Properties *(or open **`Tools → Stinger Studio`**)*.
-4. Pick a starter preset, tweak styles/FX/colors/logo/SFX with live 60 fps preview, and click **Apply to OBS**.
+4. Pick a starter preset, adjust style, effects, colours, logo and sound with the live preview, and click **Apply to OBS**.
 
 ## Curated Starter Presets
 
 | Preset | Style | Highlight |
 |---|---|---|
 | **Plexus Smoke** | Ribbon Slash | Charcoal diagonal slash + `#3CA0FF` edge glow |
-| **Cyber Tear** | Cyber Tear | Block tear + chromatic split + zap SFX |
+| **Cyber Tear** | Cyber Tear | Picture tears into blocks and re-forms + zap SFX |
 | **VHS Rewind** | Whip Pan | Tracking bar, wobble, scanlines, snow, static hiss |
-| **Grunge Emblem** | Grunge Matte | Dark FBM matte fading in with your logo & rumble |
+| **Grunge Emblem** | Dry Brush | Brush strokes paint the screen, then peel away + rumble |
 | **Esports Crimson** | Ribbon Slash | Fast 4-layer crimson sweep + sub impact |
-| **Blast Doors** | Blast Doors | Interlocking bulkheads + mechanical clack |
+| **Blast Doors** | Blast Doors | Armoured doors slam, lock and blow open + clack |
 | **Kinetic Chevrons** | Kinetic Chevrons | Forward-thrust arrow ribbons |
-| **Liquid Curtain** | Liquid Wave | Organic layered waves + soft swish |
-| **Hex Aperture** | Geometric Iris | Hexagonal iris pop + spinning emblem |
-| **Pixel Mosaic** | Pixel Mosaic | Retro block reveal + chromatic flash |
-| **Shatter Strike** | Shatter Glass | Voronoi glass fracture, flare, embers & shatter SFX |
-| **CRT Shutdown** | CRT Power Off | Phosphor collapse beam + flyback zap |
-| **Ink Bloom** | Ink Bloom | 6-seed organic splatter + 550 ms logo hang |
+| **Liquid Curtain** | Liquid Wave | Glossy overlapping waves + soft swish |
+| **Hex Aperture** | Geometric Iris | Machined blades close to a hexagon + spinning emblem |
+| **Pixel Mosaic** | Pixel Mosaic | Lit tiles flip in a diagonal wave |
+| **Shatter Strike** | Shatter Glass | Scene cracks on impact and bursts into glass, sound in sync |
+| **CRT Shutdown** | CRT Power Off | Tube collapses to a line, then a dot + flyback zap |
+| **Ink Bloom** | Ink Bloom | Pigment blooming through water + 550 ms logo hold |
 | **Radar Lock** | Radial Radar | Tactical sweep wipe + HUD rings & tech brackets |
 
 ## Building from Source
@@ -65,15 +66,29 @@ Traditional video stingers are bulky, locked to one resolution/FPS, and force yo
 .\install.ps1
 ```
 
+### Working on the look
+
+`scripts\build-tool.ps1` runs the real shader, transition and editor outside OBS (after one full build):
+
+```powershell
+.\scripts\build-tool.ps1 sheet sheet.png all - "LIVE NOW"   # every preset as a contact sheet
+.\scripts\build-tool.ps1 check                              # exact pass-through at both ends, invisible cut
+.\scripts\build-tool.ps1 bench                              # GPU time per style at 1080p
+.\scripts\build-tool.ps1 ui                                 # drives the editor and checks the result
+```
+
+GPU time at 1080p on an RTX 5060 Ti: about 1.6 to 5.4 ms per frame while a stinger is moving, 0.6 to 1.5 ms during the hold, nothing between transitions. Lower Motion Blur first if you need to save GPU.
+
 ## Architecture
 
 ```text
 obs-stinger-studio
-├── crates/stinger-core      # Pure-Rust recipes, presets, easing, SFX synth, WAV I/O, CPU preview
+├── crates/stinger-core      # Pure-Rust recipes, presets, easing, SFX synth, WAV I/O
 ├── crates/obs-stinger-ffi   # C ABI staticlib bridge
 ├── include/stinger_ffi.h    # C header shared with C++17
-├── data/effects/            # Single-pass libobs HLSL shader (stinger_studio.effect)
-├── ui/                      # OBS transition + Plexus Forge Qt6 Studio Editor
+├── data/effects/            # The libobs HLSL effect (stinger_studio.effect)
+├── ui/                      # OBS transition, shared GPU renderer, Qt6 Studio editor
+├── tools/                   # stinger_render: contact sheets, checks and GPU timings without OBS
 └── installer/               # Inno Setup 6 + PE export/import audit packaging
 ```
 

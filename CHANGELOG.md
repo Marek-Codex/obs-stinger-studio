@@ -2,6 +2,27 @@
 
 All notable changes to **OBS Stinger Studio** are documented in this file.
 
+## [1.2.0] — 2026-12-21
+
+### Changed
+- **All 14 styles rebuilt.** Real materials, lighting and layered motion instead of flat shapes, drawn through an HDR pipeline with multi-level bloom, lens streaks and a filmic highlight roll-off. The first and last frames match your scenes exactly.
+- **Studio editor redesigned.** The preview now runs the same renderer as the live transition. Presets and styles are thumbnails that play on hover, controls that a style ignores are hidden, and presets no longer erase your logo or tagline.
+- Logo entrances use springs timed in seconds, *Back* and *Elastic* easing really overshoot, and logos render sharp on 4K canvases.
+- *Glass Shatter* follows the picture with the shatter style: it hits on the first crack and again when the cover bursts.
+- Presets retuned. Saved stingers and `.json` files from earlier versions still load, with the new look.
+- GPU cost is higher than the old single pass; see the README for timings.
+
+### Added
+- **Motion Blur** and **Camera Punch** effects (10 in total).
+- Timeline with draggable hold edges and cut marker, and the sound's waveform.
+- Preview between your own OBS scenes, slow motion, synced sound, palettes, live colour picking, undo/redo, **Surprise me**, and a sample logo that only shows in the preview.
+- The editor warns before closing or switching transitions with changes that have not been applied.
+- `scripts\build-tool.ps1`: renders, checks and times everything without OBS.
+
+### Fixed
+- If the shader cannot load, viewers now get a clean cut instead of a black screen.
+- Styles compile in the background when OBS starts, so the first transition does not stall.
+
 ## [1.1.0] — 2026-12-21
 
 ### Fixed
