@@ -1,8 +1,7 @@
 #include "StingerStudioDialog.h"
 #include "StingerTransition.h"
+#include "StudioWidgets.h"
 #include "stinger_ffi.h"
-
-#include <obs-frontend-api.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -15,36 +14,88 @@
 #include <mmsystem.h>
 #endif
 
+#include <QButtonGroup>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QColorDialog>
-#include <QComboBox>
-#include <QDateTime>
 #include <QFile>
 #include <QFileDialog>
-#include <QFormLayout>
 #include <QGridLayout>
-#include <QGroupBox>
 #include <QHBoxLayout>
+#include <QImageReader>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
-#include <QSlider>
+#include <QRandomGenerator>
+#include <QScrollArea>
+#include <QShortcut>
 #include <QSpinBox>
+#include <QStyle>
 #include <QTabWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <iterator>
 
 namespace {
 
-constexpr uint32_t kPreviewW = 480;
-constexpr uint32_t kPreviewH = 270;
+struct StyleInfo {
+    const char *id;
+    const char *name;
+    const char *angle;  // label for the angle control, or null when the style ignores it
+    const char *layers; // label for the layers control, or null
+    bool softness;
+    const char *sfx; // sound that suits it, for Surprise me
+    float still;     // how far into the In phase its thumbnail looks best
+};
 
-std::string take_cstr(char *ptr)
+// Order matches TransitionStyle in stinger-core.
+const StyleInfo kStyles[] = {
+    {"ribbon_slash", "Ribbon Slash", "Slash angle", "Ribbons", true, "air_whoosh", 0.36f},
+    {"blast_doors", "Blast Doors", "Door angle", "Door plates", true, "shutter_clack", 0.26f},
+    {"kinetic_chevrons", "Chevrons", "Direction", "Arrows", true, "air_whoosh", 0.36f},
+    {"cyber_tear", "Cyber Tear", nullptr, "Block detail", false, "cyber_zap", 0.38f},
+    {"liquid_wave", "Liquid Wave", "Flow direction", "Waves", true, "soft_swish", 0.42f},
+    {"geometric_iris", "Iris", "Rotation", "Blade detail", true, "sub_impact", 0.32f},
+    {"venetian_slats", "Slats", "Slat angle", "Slats", false, "shutter_clack", 0.42f},
+    {"whip_pan", "Whip Pan", "Pan direction", "Light streaks", false, "vhs_static", 0.70f},
+    {"pixel_mosaic", "Mosaic", "Wave direction", "Tile density", false, "crt_zap", 0.32f},
+    {"grunge_matte", "Dry Brush", "Stroke angle", "Strokes", true, "grunge_rumble", 0.45f},
+    {"shatter_glass", "Shatter", nullptr, "Shard count", false, "glass_shatter", 0.72f},
+    {"crt_power_off", "CRT Off", nullptr, nullptr, false, "crt_zap", 0.42f},
+    {"ink_bloom", "Ink Bloom", nullptr, "Ink drops", true, "soft_swish", 0.62f},
+    {"radial_radar", "Radar", "Start angle", "Contacts", true, "sub_impact", 0.45f},
+};
+static_assert(std::size(kStyles) == StingerRenderer::kStyles, "style table out of date");
+
+int style_index(const QString &id)
+{
+    for (int i = 0; i < StingerRenderer::kStyles; i++) {
+        if (id == kStyles[i].id)
+            return i;
+    }
+    return 0;
+}
+
+struct Palette {
+    const char *name, *primary, *secondary, *accent;
+};
+const Palette kPalettes[] = {
+    {"Smoke", "#0B0C0E", "#17181C", "#3CA0FF"},  {"Crimson", "#0E0A0C", "#5E0A17", "#FF3350"},
+    {"Violet", "#0A0912", "#1E1233", "#A03CFF"}, {"Amber", "#0E0C0A", "#2A1D10", "#F0B35A"},
+    {"Mint", "#08100E", "#12302A", "#34D399"},   {"Sunset", "#140B1C", "#4A1648", "#FF7A45"},
+    {"Ice", "#0A1016", "#1C3A52", "#9BE8FF"},    {"Toxic", "#0A0E08", "#1C2C12", "#B6FF3C"},
+    {"Rose", "#120A10", "#3C1230", "#FF6FB5"},   {"Mono", "#08090A", "#24272C", "#F2F4F8"},
+};
+
+std::string take_string(char *ptr)
 {
     if (!ptr)
         return "{}";
@@ -53,1120 +104,1373 @@ std::string take_cstr(char *ptr)
     return out;
 }
 
-QString style_id_from_index(int i)
+QJsonObject parse(const std::string &json)
 {
-    static const char *kIds[] = {
-        "ribbon_slash",    "blast_doors",    "kinetic_chevrons", "cyber_tear",
-        "liquid_wave",     "geometric_iris", "venetian_slats",   "whip_pan",
-        "pixel_mosaic",    "grunge_matte",   "shatter_glass",    "crt_power_off",
-        "ink_bloom",       "radial_radar",
-    };
-    return (i >= 0 && i < 14) ? kIds[i] : kIds[0];
+    return QJsonDocument::fromJson(QByteArray::fromStdString(json)).object();
 }
 
-int index_from_style_id(const QString &id)
+std::string serialize(const QJsonObject &o)
 {
-    for (int i = 0; i < 14; i++) {
-        if (style_id_from_index(i) == id)
-            return i;
+    return QJsonDocument(o).toJson(QJsonDocument::Compact).toStdString();
+}
+
+int duration_of(const QJsonObject &recipe) { return recipe.value("recommended_duration_ms").toInt(1400); }
+
+// Owned reference to an OBS source, released on scope exit.
+struct SourceRef {
+    obs_source_t *ptr = nullptr;
+    explicit SourceRef(obs_source_t *p) : ptr(p) {}
+    SourceRef(SourceRef &&o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+    SourceRef(const SourceRef &) = delete;
+    SourceRef &operator=(const SourceRef &) = delete;
+    ~SourceRef()
+    {
+        if (ptr)
+            obs_source_release(ptr);
     }
-    return 0;
-}
+};
 
-QString easing_id_from_index(int i)
+template<typename Fn> void for_each_stinger(Fn fn)
 {
-    static const char *kIds[] = {"snappy_expo", "back_overshoot", "smooth_cubic", "elastic", "linear"};
-    return (i >= 0 && i < 5) ? kIds[i] : kIds[0];
-}
-
-int index_from_easing_id(const QString &id)
-{
-    for (int i = 0; i < 5; i++) {
-        if (easing_id_from_index(i) == id)
-            return i;
-    }
-    return 0;
-}
-
-QString logo_anim_id_from_index(int i)
-{
-    static const char *kIds[] = {"none", "pop", "slide", "spin", "glitch_in", "fade_pulse", "zoom_impact"};
-    return (i >= 0 && i < 7) ? kIds[i] : kIds[1];
-}
-
-int index_from_logo_anim_id(const QString &id)
-{
-    for (int i = 0; i < 7; i++) {
-        if (logo_anim_id_from_index(i) == id)
-            return i;
-    }
-    return 1;
-}
-
-QString frame_id_from_index(int i)
-{
-    static const char *kIds[] = {"none", "minimal_line", "tech_brackets", "glow_halo", "pulse_ring"};
-    return (i >= 0 && i < 5) ? kIds[i] : kIds[0];
-}
-
-int index_from_frame_id(const QString &id)
-{
-    for (int i = 0; i < 5; i++) {
-        if (frame_id_from_index(i) == id)
-            return i;
-    }
-    return 0;
-}
-
-QString sfx_id_from_index(int i)
-{
-    static const char *kIds[] = {"none",          "air_whoosh",    "sub_impact",
-                                 "cyber_zap",     "vhs_static",    "shutter_clack",
-                                 "grunge_rumble", "soft_swish",    "crt_zap",
-                                 "glass_shatter", "custom_wav"};
-    return (i >= 0 && i < 11) ? kIds[i] : kIds[1];
-}
-
-int index_from_sfx_id(const QString &id)
-{
-    for (int i = 0; i < 11; i++) {
-        if (sfx_id_from_index(i) == id)
-            return i;
-    }
-    return 1;
-}
-
-QString fade_id_from_index(int i)
-{
-    static const char *kIds[] = {"crossfade", "fade_out_fade_in", "cut_at_peak"};
-    return (i >= 0 && i < 3) ? kIds[i] : kIds[0];
-}
-
-int index_from_fade_id(const QString &id)
-{
-    for (int i = 0; i < 3; i++) {
-        if (fade_id_from_index(i) == id)
-            return i;
-    }
-    return 0;
-}
-
-int iris_sides_from_index(int i)
-{
-    static const int kSides[] = {0, 3, 4, 6, 8};
-    return (i >= 0 && i < 5) ? kSides[i] : 6;
-}
-
-int index_from_iris_sides(int sides)
-{
-    static const int kSides[] = {0, 3, 4, 6, 8};
-    for (int i = 0; i < 5; i++) {
-        if (kSides[i] == sides)
-            return i;
-    }
-    return 3;
-}
-
-obs_source_t *find_transition_by_name(const QString &target_name)
-{
-    if (target_name.isEmpty())
-        return nullptr;
     struct obs_frontend_source_list list{};
     obs_frontend_get_transitions(&list);
-    obs_source_t *found = nullptr;
     for (size_t i = 0; i < list.sources.num; i++) {
         obs_source_t *src = list.sources.array[i];
-        if (!src)
-            continue;
-        const char *id = obs_source_get_id(src);
-        const char *name = obs_source_get_name(src);
-        if (id && strcmp(id, STINGER_SOURCE_ID) == 0 && name &&
-            QString::fromUtf8(name) == target_name) {
-            found = obs_source_get_ref(src);
-            break;
-        }
+        const char *id = src ? obs_source_get_id(src) : nullptr;
+        const char *name = src ? obs_source_get_name(src) : nullptr;
+        if (id && name && strcmp(id, STINGER_SOURCE_ID) == 0)
+            fn(src, QString::fromUtf8(name));
     }
     obs_frontend_source_list_free(&list);
-    return found;
 }
 
-QWidget *make_slider_row(QSlider *slider, QLabel *val_label)
+SourceRef find_stinger(const QString &wanted)
 {
-    auto *w = new QWidget();
-    auto *l = new QHBoxLayout(w);
-    l->setContentsMargins(0, 0, 0, 0);
-    l->setSpacing(10);
-    l->addWidget(slider, 1);
-    val_label->setMinimumWidth(52);
-    val_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    val_label->setObjectName("MonoValue");
-    l->addWidget(val_label);
-    return w;
+    obs_source_t *found = nullptr;
+    for_each_stinger([&](obs_source_t *src, const QString &name) {
+        if (!found && name == wanted)
+            found = obs_source_get_ref(src);
+    });
+    return SourceRef(found);
+}
+
+// Stand-in emblem so logo controls have something to act on before the user adds artwork.
+QImage sample_logo()
+{
+    QImage img(900, 420, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+    QLinearGradient face(0, 0, 0, 420);
+    face.setColorAt(0.0, QColor("#FFFFFF"));
+    face.setColorAt(1.0, QColor("#C9D0DB"));
+    p.setPen(QPen(QBrush(face), 14, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawRoundedRect(QRectF(30, 30, 840, 360), 46, 46);
+    QFont f("Segoe UI Variable Display");
+    f.setPixelSize(130);
+    f.setWeight(QFont::Black);
+    p.setFont(f);
+    p.drawText(img.rect(), Qt::AlignCenter, "YOUR LOGO");
+    p.end();
+    return img.convertToFormat(QImage::Format_RGBA8888);
+}
+
+QPushButton *make_button(const QString &text, const char *name = nullptr)
+{
+    auto *b = new QPushButton(text);
+    b->setAutoDefault(false);
+    b->setFocusPolicy(Qt::TabFocus); // keep Space free for play/pause after a click
+    if (name)
+        b->setObjectName(name);
+    return b;
+}
+
+QLabel *make_label(const QString &text, const char *name)
+{
+    auto *l = new QLabel(text);
+    l->setObjectName(name);
+    return l;
+}
+
+QWidget *labelled_row(const QString &label, QWidget *content)
+{
+    auto *row = new QWidget();
+    auto *lay = new QHBoxLayout(row);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(10);
+    auto *l = make_label(label, "RowLabel");
+    l->setFixedWidth(118);
+    lay->addWidget(l);
+    lay->addWidget(content, 1);
+    return row;
+}
+
+struct Page {
+    QScrollArea *area;
+    QVBoxLayout *lay;
+};
+
+Page make_page()
+{
+    auto *area = new QScrollArea();
+    area->setWidgetResizable(true);
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setFrameShape(QFrame::NoFrame);
+    auto *body = new QWidget();
+    body->setObjectName("PageBody");
+    auto *lay = new QVBoxLayout(body);
+    lay->setContentsMargins(14, 14, 14, 14);
+    lay->setSpacing(10);
+    area->setWidget(body);
+    return {area, lay};
+}
+
+void add_heading(QVBoxLayout *page, const QString &text)
+{
+    if (page->count() > 0)
+        page->addSpacing(8);
+    page->addWidget(make_label(text, "Heading"));
 }
 
 } // namespace
 
-StingerPreviewWidget::StingerPreviewWidget(QWidget *parent) : QWidget(parent)
+StingerStudioDialog::StingerStudioDialog(const std::string &effect_path, QWidget *parent) : QDialog(parent)
 {
-    setMinimumSize(440, 248);
-    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-}
+    setWindowTitle("Stinger Studio");
+    setWindowFlags(windowFlags() | Qt::WindowMinMaxButtonsHint);
+    setMinimumSize(1020, 640);
+    resize(1320, 800);
 
-void StingerPreviewWidget::set_frame(const QImage &img, float t, float cut_point,
-                                     float hold_start, float hold_end)
-{
-    m_frame = img;
-    m_t = std::clamp(t, 0.0f, 1.0f);
-    m_cut_point = std::clamp(cut_point, 0.25f, 0.75f);
-    m_hold_start = std::clamp(hold_start, 0.0f, m_cut_point);
-    m_hold_end = std::clamp(hold_end, m_cut_point, 1.0f);
-    update();
-}
+    m_engine = std::make_unique<StingerPreviewEngine>(effect_path);
+    m_tile_engine = std::make_unique<StingerPreviewEngine>(effect_path);
+    m_defaults = parse(take_string(stinger_default_recipe_json()));
+    m_recipe = m_defaults;
 
-void StingerPreviewWidget::paintEvent(QPaintEvent *)
-{
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(16, 12, 16, 12);
+    root->setSpacing(12);
+    root->addWidget(build_top_bar());
 
-    p.fillRect(rect(), QColor("#0B0C0E"));
+    auto *body = new QHBoxLayout();
+    body->setSpacing(16);
+    body->addWidget(build_stage(), 1);
+    m_tabs = new QTabWidget();
+    m_tabs->setFixedWidth(440);
+    m_tabs->addTab(build_presets_page(), "Presets");
+    m_tabs->addTab(build_style_page(), "Style");
+    m_tabs->addTab(build_effects_page(), "Effects");
+    m_tabs->addTab(build_brand_page(), "Brand");
+    m_tabs->addTab(build_sound_page(), "Sound");
+    body->addWidget(m_tabs);
+    root->addLayout(body, 1);
+    root->addWidget(build_footer());
+    apply_theme();
 
-    const float view_aspect = static_cast<float>(width()) / std::max(1, height());
-    const float target_aspect = 16.0f / 9.0f;
-    QRectF draw_rect;
-    if (view_aspect > target_aspect) {
-        float h = static_cast<float>(height()) - 8.0f;
-        float w = h * target_aspect;
-        draw_rect = QRectF((width() - w) * 0.5f, 4.0f, w, h);
-    } else {
-        float w = static_cast<float>(width()) - 8.0f;
-        float h = w / target_aspect;
-        draw_rect = QRectF(4.0f, (height() - h) * 0.5f, w, h);
-    }
+    auto *undo = new QShortcut(QKeySequence::Undo, this);
+    connect(undo, &QShortcut::activated, m_undo_btn, &QPushButton::click);
+    auto *redo = new QShortcut(QKeySequence::Redo, this);
+    connect(redo, &QShortcut::activated, m_redo_btn, &QPushButton::click);
 
-    p.setPen(QPen(QColor(255, 255, 255, 22), 1.0));
-    p.drawRoundedRect(draw_rect.adjusted(-0.5, -0.5, 0.5, 0.5), 8.0, 8.0);
-
-    if (!m_frame.isNull()) {
-        p.drawImage(draw_rect, m_frame);
-    }
-
-    // Scene A / Scene B pill
-    const bool show_b = m_t >= m_cut_point;
-    QRectF badge(draw_rect.left() + 10.0, draw_rect.top() + 10.0, 74.0, 22.0);
-    p.setBrush(show_b ? QColor(160, 60, 255, 195) : QColor(60, 160, 255, 195));
-    p.setPen(Qt::NoPen);
-    p.drawRoundedRect(badge, 6.0, 6.0);
-    p.setPen(show_b ? QColor("#ECEDEF") : QColor("#06121F"));
-    QFont f("Segoe UI", 8, QFont::Bold);
-    p.setFont(f);
-    p.drawText(badge, Qt::AlignCenter, show_b ? "SCENE B" : "SCENE A");
-
-    // Live 3-phase pill (IN / HOLD / OUT)
-    const bool in_hold = m_t >= m_hold_start && m_t <= m_hold_end && (m_hold_end - m_hold_start) > 0.01f;
-    const QString phase_txt = in_hold ? "HOLD" : (m_t < m_hold_start ? "IN" : "OUT");
-    QRectF pbadge(draw_rect.right() - 62.0, draw_rect.top() + 10.0, 52.0, 22.0);
-    p.setBrush(in_hold ? QColor(240, 179, 90, 210) : QColor(17, 18, 21, 185));
-    p.drawRoundedRect(pbadge, 6.0, 6.0);
-    p.setPen(in_hold ? QColor("#06121F") : QColor("#A4A7AE"));
-    p.drawText(pbadge, Qt::AlignCenter, phase_txt);
-
-    // Timeline bar + translucent Hold Plateau band + amber Cut Point tick
-    const float bar_y = static_cast<float>(draw_rect.bottom()) - 5.0f;
-    QRectF bar_bg(draw_rect.left(), bar_y, draw_rect.width(), 5.0);
-    p.fillRect(bar_bg, QColor(0, 0, 0, 175));
-
-    if (m_hold_end > m_hold_start + 0.005f) {
-        const float hx0 = static_cast<float>(draw_rect.left() + draw_rect.width() * m_hold_start);
-        const float hx1 = static_cast<float>(draw_rect.left() + draw_rect.width() * m_hold_end);
-        p.fillRect(QRectF(hx0, bar_y - 2.0f, hx1 - hx0, 7.0f), QColor(60, 160, 255, 115));
-    }
-
-    QRectF bar_fg(draw_rect.left(), bar_y, draw_rect.width() * m_t, 5.0);
-    p.fillRect(bar_fg, QColor("#3CA0FF"));
-    const float cut_x = static_cast<float>(draw_rect.left() + draw_rect.width() * m_cut_point);
-    p.fillRect(QRectF(cut_x - 1.0f, bar_y - 4.0f, 2.0f, 9.0f), QColor("#F0B35A"));
-}
-
-StingerStudioDialog::StingerStudioDialog(QWidget *parent) : QDialog(parent)
-{
-    setWindowTitle("Stinger Studio — Plexus Forge");
-    resize(1120, 710);
-    setMinimumSize(980, 620);
-    m_preview_rgba.resize(kPreviewW * kPreviewH * 4, 255);
-
-    load_presets();
-    build_ui();
-    apply_smoke_theme();
-
-    std::string def_json = take_cstr(stinger_default_recipe_json());
-    m_recipe = QJsonDocument::fromJson(QByteArray::fromStdString(def_json)).object();
-    sync_widgets_from_recipe();
-    m_brand_image = stinger_build_brand_image(m_recipe.value("logo_path").toString(),
-                                              m_recipe.value("tagline").toString());
-    render_preview_now();
-
-    m_last_tick_ms = QDateTime::currentMSecsSinceEpoch();
-    m_anim_timer.setInterval(16);
-    connect(&m_anim_timer, &QTimer::timeout, this, [this]() {
-        if (!m_playing || !isVisible())
-            return;
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        const float dt_sec = std::clamp((now - m_last_tick_ms) / 1000.0f, 0.0f, 0.1f);
-        m_last_tick_ms = now;
-        const float dur_sec = std::max(0.3f, m_duration_spin->value() / 1000.0f);
-        m_t += dt_sec / dur_sec;
-        if (m_t > 1.0f) {
-            if (m_loop_cb->isChecked()) {
-                m_t = std::fmod(m_t, 1.0f);
-            } else {
-                m_t = 1.0f;
-                m_playing = false;
-                m_play_btn->setText("Play");
-            }
-        }
-        m_updating_ui = true;
-        m_timeline->setValue(static_cast<int>(std::round(m_t * 1000.0f)));
-        m_updating_ui = false;
-        render_preview_now();
+    // Work that is too heavy for every slider step runs once the user pauses.
+    m_settle_timer.setSingleShot(true);
+    m_settle_timer.setInterval(180);
+    connect(&m_settle_timer, &QTimer::timeout, this, [this]() {
+        refresh_waveform();
+        for (auto &tile : m_tiles)
+            tile.stale |= tile.preset.isEmpty();
     });
-    m_anim_timer.start();
+    m_timer.setInterval(16);
+    m_timer.setTimerType(Qt::PreciseTimer);
+    connect(&m_timer, &QTimer::timeout, this, &StingerStudioDialog::tick);
+    m_tile_timer.setInterval(33);
+    connect(&m_tile_timer, &QTimer::timeout, this, &StingerStudioDialog::tick_tiles);
+
+    obs_frontend_add_event_callback(on_frontend_event, this);
+    rebuild_brand();
+    recipe_changed(true);
+    refresh_scenes();
+    set_status("", "info");
+    m_clock.start();
+    m_preview->setFocus();
 }
 
 StingerStudioDialog::~StingerStudioDialog()
 {
-    m_anim_timer.stop();
+    obs_frontend_remove_event_callback(on_frontend_event, this);
     stop_sfx();
 }
 
-void StingerStudioDialog::load_presets()
+// ------------------------------------------------------------------ layout
+
+QWidget *StingerStudioDialog::build_top_bar()
 {
-    std::string raw = take_cstr(stinger_presets_json());
-    m_presets = QJsonDocument::fromJson(QByteArray::fromStdString(raw)).array();
+    auto *bar = new QWidget();
+    auto *lay = new QHBoxLayout(bar);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(8);
+    lay->addWidget(make_label("Stinger Studio", "Title"));
+    lay->addSpacing(12);
+    lay->addWidget(make_label("Editing", "Muted"));
+    m_transition_combo = new StudioCombo();
+    m_transition_combo->setMinimumWidth(230);
+    m_transition_combo->setAccessibleName("OBS transition to edit");
+    connect(m_transition_combo, &QComboBox::activated, this, [this](int index) {
+        if (index == m_transition_index || index >= m_transition_names.size())
+            return;
+        if (!resolve_unsaved()) {
+            m_transition_combo->setCurrentIndex(m_transition_index);
+            return;
+        }
+        m_transition_index = index;
+        load_selected_transition();
+    });
+    lay->addWidget(m_transition_combo);
+    m_status = make_label("", "Status");
+    lay->addWidget(m_status);
+    lay->addStretch(1);
+    m_undo_btn = make_button("Undo");
+    m_undo_btn->setToolTip("Undo the last change (Ctrl+Z)");
+    connect(m_undo_btn, &QPushButton::clicked, this, [this]() { step_history(m_undo, m_redo); });
+    lay->addWidget(m_undo_btn);
+    m_redo_btn = make_button("Redo");
+    m_redo_btn->setToolTip("Redo (Ctrl+Y)");
+    connect(m_redo_btn, &QPushButton::clicked, this, [this]() { step_history(m_redo, m_undo); });
+    lay->addWidget(m_redo_btn);
+    return bar;
 }
 
-void StingerStudioDialog::build_ui()
+QWidget *StingerStudioDialog::build_stage()
 {
-    auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(16, 14, 16, 14);
-    root->setSpacing(12);
+    auto *stage = new QWidget();
+    auto *lay = new QVBoxLayout(stage);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(10);
 
-    // Top bar
-    auto *top_bar = new QHBoxLayout();
-    auto *title_lbl = new QLabel("STINGER STUDIO");
-    title_lbl->setObjectName("TitleLabel");
-    top_bar->addWidget(title_lbl);
+    m_preview = new StudioPreview();
+    connect(m_preview, &StudioPreview::clicked, this, [this]() { set_playing(!m_playing); });
+    lay->addWidget(m_preview, 1);
 
-    auto *ver_chip = new QLabel("v1.1.0");
-    ver_chip->setObjectName("VersionChip");
-    top_bar->addWidget(ver_chip);
-
-    top_bar->addSpacing(14);
-    auto *target_lbl = new QLabel("Transition:");
-    target_lbl->setObjectName("MutedLabel");
-    top_bar->addWidget(target_lbl);
-
-    m_transition_combo = new QComboBox();
-    m_transition_combo->setMinimumWidth(200);
-    connect(m_transition_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int idx) {
-                if (m_updating_ui || idx < 0 || idx >= m_transition_names.size())
-                    return;
-                obs_source_t *src = find_transition_by_name(m_transition_names[idx]);
-                if (src) {
-                    std::string json = stinger_get_source_recipe_json(src);
-                    obs_source_release(src);
-                    QJsonObject obj = QJsonDocument::fromJson(QByteArray::fromStdString(json)).object();
-                    load_recipe_object(obj, true);
-                }
-            });
-    top_bar->addWidget(m_transition_combo);
-
-    auto *refresh_btn = new QPushButton("Refresh");
-    connect(refresh_btn, &QPushButton::clicked, this, [this]() { refresh_transitions(nullptr); });
-    top_bar->addWidget(refresh_btn);
-
-    top_bar->addStretch(1);
-    m_status_badge = new QLabel("Ready");
-    m_status_badge->setObjectName("StatusBadge");
-    top_bar->addWidget(m_status_badge);
-    root->addLayout(top_bar);
-
-    auto *body = new QHBoxLayout();
-    body->setSpacing(14);
-
-    // Left column: Preview + Transport + 14-Preset Grid (2x7)
-    auto *left = new QVBoxLayout();
-    left->setSpacing(10);
-
-    m_preview = new StingerPreviewWidget();
-    left->addWidget(m_preview, 1);
-
-    auto *scrub_row = new QHBoxLayout();
-    m_timeline = new QSlider(Qt::Horizontal);
-    m_timeline->setRange(0, 1000);
-    m_timeline->setValue(500);
-    connect(m_timeline, &QSlider::valueChanged, this, [this](int val) {
-        if (m_updating_ui)
-            return;
-        m_playing = false;
-        m_play_btn->setText("Play");
-        m_t = val / 1000.0f;
-        render_preview_now();
-    });
-    scrub_row->addWidget(m_timeline, 1);
-
-    m_time_label = new QLabel("50% · 700 ms");
-    m_time_label->setObjectName("MonoValue");
-    m_time_label->setMinimumWidth(112);
-    m_time_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    scrub_row->addWidget(m_time_label);
-    left->addLayout(scrub_row);
+    m_timeline = new StudioTimeline();
+    connect(m_timeline, &StudioTimeline::scrubbed, this, &StingerStudioDialog::pause_at);
+    connect(m_timeline, &StudioTimeline::cut_changed, this,
+            [this](float cut) { edit("cut_point", std::round(cut * 100.0) / 100.0, true); });
+    connect(m_timeline, &StudioTimeline::hold_changed, this, [this](int ms) { edit("hold_ms", ms, true); });
+    lay->addWidget(m_timeline);
 
     auto *transport = new QHBoxLayout();
-    m_play_btn = new QPushButton("Pause");
-    connect(m_play_btn, &QPushButton::clicked, this, [this]() {
-        m_playing = !m_playing;
-        m_last_tick_ms = QDateTime::currentMSecsSinceEpoch();
-        if (m_playing && m_t >= 0.99f)
-            m_t = 0.0f;
-        m_play_btn->setText(m_playing ? "Pause" : "Play");
-    });
+    transport->setSpacing(8);
+    m_play_btn = make_button("Pause");
+    m_play_btn->setFixedWidth(82);
+    m_play_btn->setToolTip("Play or pause (Space)");
+    connect(m_play_btn, &QPushButton::clicked, this, [this]() { set_playing(!m_playing); });
     transport->addWidget(m_play_btn);
 
-    m_loop_cb = new QCheckBox("Loop");
-    m_loop_cb->setChecked(true);
-    transport->addWidget(m_loop_cb);
-
-    auto *sfx_btn = new QPushButton("Preview SFX");
-    connect(sfx_btn, &QPushButton::clicked, this, &StingerStudioDialog::preview_sfx);
-    transport->addWidget(sfx_btn);
-
-    transport->addStretch(1);
-    auto *dur_lbl = new QLabel("Duration:");
-    dur_lbl->setObjectName("MutedLabel");
-    transport->addWidget(dur_lbl);
-    m_duration_spin = new QSpinBox();
-    m_duration_spin->setRange(300, 3000);
-    m_duration_spin->setSingleStep(50);
-    m_duration_spin->setSuffix(" ms");
-    m_duration_spin->setValue(1400);
-    connect(m_duration_spin, QOverload<int>::of(&QSpinBox::valueChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    transport->addWidget(m_duration_spin);
-    left->addLayout(transport);
-
-    auto *preset_group = new QGroupBox("Starter Presets (14)");
-    auto *preset_grid = new QGridLayout(preset_group);
-    preset_grid->setContentsMargins(10, 12, 10, 10);
-    preset_grid->setSpacing(6);
-    for (int i = 0; i < m_presets.size(); i++) {
-        const QJsonObject p = m_presets[i].toObject();
-        auto *btn = new QPushButton(p.value("name").toString());
-        btn->setToolTip(p.value("description").toString());
-        btn->setObjectName("PresetCard");
-        connect(btn, &QPushButton::clicked, this, [this, p]() {
-            load_recipe_object(p.value("recipe").toObject(), true);
-            m_t = 0.0f;
-            m_playing = true;
-            m_play_btn->setText("Pause");
-            m_last_tick_ms = QDateTime::currentMSecsSinceEpoch();
+    auto *speeds = new QButtonGroup(this);
+    auto *speed_lay = new QHBoxLayout();
+    speed_lay->setSpacing(2);
+    const QPair<const char *, double> speed_options[] = {{"¼×", 0.25}, {"½×", 0.5}, {"1×", 1.0}};
+    for (const auto &option : speed_options) {
+        const double value = option.second;
+        auto *b = make_button(QString::fromUtf8(option.first), "Segment");
+        b->setCheckable(true);
+        b->setChecked(value == 1.0);
+        b->setToolTip(QString("Preview at %1% speed").arg(static_cast<int>(value * 100)));
+        connect(b, &QPushButton::clicked, this, [this, value]() {
+            m_speed = value;
+            if (value != 1.0)
+                stop_sfx();
         });
-        preset_grid->addWidget(btn, i / 7, i % 7);
-        m_preset_buttons.push_back(btn);
+        speeds->addButton(b);
+        speed_lay->addWidget(b);
     }
-    left->addWidget(preset_group);
-    body->addLayout(left, 6);
+    transport->addLayout(speed_lay);
 
-    // Right column: 4-tab inspector
-    auto *tabs = new QTabWidget();
-    tabs->setMinimumWidth(405);
-
-    // Tab 1: Motion & Timing
-    auto *tab_motion = new QWidget();
-    auto *mf = new QFormLayout(tab_motion);
-    mf->setSpacing(11);
-    mf->setContentsMargins(14, 16, 14, 14);
-
-    m_style_combo = new QComboBox();
-    m_style_combo->addItems({"Ribbon Slash", "Blast Doors", "Kinetic Chevrons", "Cyber Tear",
-                             "Liquid Wave", "Geometric Iris", "Venetian Slats", "Whip Pan + Blur",
-                             "Pixel Mosaic", "Grunge Matte", "Shatter Glass", "CRT Power Off",
-                             "Ink Bloom", "Radial Radar"});
-    connect(m_style_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    mf->addRow("Style", m_style_combo);
-
-    m_easing_combo = new QComboBox();
-    m_easing_combo->addItems({"Snappy Expo", "Back Overshoot", "Smooth Cubic", "Elastic", "Linear"});
-    connect(m_easing_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    mf->addRow("Easing Curve", m_easing_combo);
-
-    m_hold_slider = new QSlider(Qt::Horizontal);
-    m_hold_slider->setRange(0, 1000);
-    m_hold_slider->setSingleStep(25);
-    m_hold_val = new QLabel("350 ms");
-    connect(m_hold_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    mf->addRow("Logo Hold Time", make_slider_row(m_hold_slider, m_hold_val));
-
-    m_angle_slider = new QSlider(Qt::Horizontal);
-    m_angle_slider->setRange(0, 360);
-    m_angle_val = new QLabel("24°");
-    connect(m_angle_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    mf->addRow("Sweep Angle", make_slider_row(m_angle_slider, m_angle_val));
-
-    m_layers_spin = new QSpinBox();
-    m_layers_spin->setRange(1, 5);
-    connect(m_layers_spin, QOverload<int>::of(&QSpinBox::valueChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    mf->addRow("Layers / Bands", m_layers_spin);
-
-    m_softness_slider = new QSlider(Qt::Horizontal);
-    m_softness_slider->setRange(0, 100);
-    m_softness_val = new QLabel("8%");
-    connect(m_softness_slider, &QSlider::valueChanged, this,
-            [this](int) { on_recipe_edited(false); });
-    mf->addRow("Edge Softness", make_slider_row(m_softness_slider, m_softness_val));
-
-    m_iris_combo = new QComboBox();
-    m_iris_combo->addItems({"Circle", "Triangle", "Diamond", "Hexagon", "Octagon"});
-    connect(m_iris_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    mf->addRow("Iris Shape", m_iris_combo);
-
-    m_cut_slider = new QSlider(Qt::Horizontal);
-    m_cut_slider->setRange(25, 75);
-    m_cut_val = new QLabel("50%");
-    connect(m_cut_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    mf->addRow("Cut Point", make_slider_row(m_cut_slider, m_cut_val));
-
-    auto *tip = new QLabel(
-        "Blue band = full-coverage HOLD plateau (up to 1000 ms) so your logo hangs cleanly "
-        "while Scene A swaps to Scene B at the amber tick.");
-    tip->setWordWrap(true);
-    tip->setObjectName("MutedLabel");
-    mf->addRow(tip);
-    tabs->addTab(tab_motion, "Motion");
-
-    // Tab 2: 8 Stackable Visual FX
-    auto *tab_fx = new QWidget();
-    auto *ff = new QFormLayout(tab_fx);
-    ff->setSpacing(11);
-    ff->setContentsMargins(14, 16, 14, 14);
-
-    m_glitch_slider = new QSlider(Qt::Horizontal);
-    m_glitch_slider->setRange(0, 100);
-    m_glitch_val = new QLabel("0%");
-    connect(m_glitch_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    ff->addRow("Glitch & Tear", make_slider_row(m_glitch_slider, m_glitch_val));
-
-    m_vhs_slider = new QSlider(Qt::Horizontal);
-    m_vhs_slider->setRange(0, 100);
-    m_vhs_val = new QLabel("0%");
-    connect(m_vhs_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    ff->addRow("VHS Distortion", make_slider_row(m_vhs_slider, m_vhs_val));
-
-    m_chroma_slider = new QSlider(Qt::Horizontal);
-    m_chroma_slider->setRange(0, 100);
-    m_chroma_val = new QLabel("16%");
-    connect(m_chroma_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    ff->addRow("Chromatic Split", make_slider_row(m_chroma_slider, m_chroma_val));
-
-    m_grunge_slider = new QSlider(Qt::Horizontal);
-    m_grunge_slider->setRange(0, 100);
-    m_grunge_val = new QLabel("14%");
-    connect(m_grunge_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    ff->addRow("Grunge Grain", make_slider_row(m_grunge_slider, m_grunge_val));
-
-    m_glow_slider = new QSlider(Qt::Horizontal);
-    m_glow_slider->setRange(0, 100);
-    m_glow_val = new QLabel("72%");
-    connect(m_glow_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    ff->addRow("Edge Glow / Flash", make_slider_row(m_glow_slider, m_glow_val));
-
-    m_anamorphic_slider = new QSlider(Qt::Horizontal);
-    m_anamorphic_slider->setRange(0, 100);
-    m_anamorphic_val = new QLabel("30%");
-    connect(m_anamorphic_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    ff->addRow("Anamorphic Flare", make_slider_row(m_anamorphic_slider, m_anamorphic_val));
-
-    m_halftone_slider = new QSlider(Qt::Horizontal);
-    m_halftone_slider->setRange(0, 100);
-    m_halftone_val = new QLabel("12%");
-    connect(m_halftone_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    ff->addRow("Tech Halftone Grid", make_slider_row(m_halftone_slider, m_halftone_val));
-
-    m_particles_slider = new QSlider(Qt::Horizontal);
-    m_particles_slider->setRange(0, 100);
-    m_particles_val = new QLabel("28%");
-    connect(m_particles_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    ff->addRow("Ember Sparks", make_slider_row(m_particles_slider, m_particles_val));
-
-    auto *fx_tip = new QLabel(
-        "All 8 FX modifiers stack inside one real-time GPU shader pass with 2.5D edge shadows.");
-    fx_tip->setWordWrap(true);
-    fx_tip->setObjectName("MutedLabel");
-    ff->addRow(fx_tip);
-    tabs->addTab(tab_fx, "FX (8)");
-
-    // Tab 3: Brand & Colors
-    auto *tab_brand = new QWidget();
-    auto *bf = new QFormLayout(tab_brand);
-    bf->setSpacing(10);
-    bf->setContentsMargins(14, 16, 14, 14);
-
-    m_pri_btn = new QPushButton();
-    m_sec_btn = new QPushButton();
-    m_acc_btn = new QPushButton();
-    connect(m_pri_btn, &QPushButton::clicked, this, [this]() { pick_color(m_col_primary, m_pri_btn); });
-    connect(m_sec_btn, &QPushButton::clicked, this, [this]() { pick_color(m_col_secondary, m_sec_btn); });
-    connect(m_acc_btn, &QPushButton::clicked, this, [this]() { pick_color(m_col_accent, m_acc_btn); });
-    bf->addRow("Primary Color", m_pri_btn);
-    bf->addRow("Secondary Color", m_sec_btn);
-    bf->addRow("Accent / Glow", m_acc_btn);
-
-    auto *logo_row = new QWidget();
-    auto *logo_lay = new QHBoxLayout(logo_row);
-    logo_lay->setContentsMargins(0, 0, 0, 0);
-    m_logo_edit = new QLineEdit();
-    m_logo_edit->setPlaceholderText("Optional PNG logo...");
-    connect(m_logo_edit, &QLineEdit::editingFinished, this, [this]() { on_recipe_edited(true); });
-    auto *browse_logo = new QPushButton("Browse");
-    connect(browse_logo, &QPushButton::clicked, this, [this]() {
-        const QString path = QFileDialog::getOpenFileName(
-            this, "Select Logo Image", QString(), "Images (*.png *.webp *.jpg *.bmp)");
-        if (!path.isEmpty()) {
-            m_logo_edit->setText(path);
-            on_recipe_edited(true);
-        }
+    m_loop = new StudioCheck("Loop");
+    m_loop->setChecked(true);
+    transport->addWidget(m_loop);
+    m_sound = new StudioCheck("Sound");
+    m_sound->setToolTip("Play the sound effect with the preview at 1× speed.\n"
+                        "It uses your default Windows audio device, so viewers can hear it "
+                        "if OBS is capturing desktop audio.");
+    connect(m_sound, &QCheckBox::toggled, this, [this](bool on) {
+        if (on)
+            restart();
+        else
+            stop_sfx();
     });
-    auto *clear_logo = new QPushButton("Clear");
-    connect(clear_logo, &QPushButton::clicked, this, [this]() {
-        m_logo_edit->clear();
-        on_recipe_edited(true);
-    });
-    logo_lay->addWidget(m_logo_edit, 1);
-    logo_lay->addWidget(browse_logo);
-    logo_lay->addWidget(clear_logo);
-    bf->addRow("Logo PNG", logo_row);
+    transport->addWidget(m_sound);
+    transport->addStretch(1);
+    m_time_label = make_label("", "Mono");
+    m_time_label->setMinimumWidth(110);
+    m_time_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    transport->addWidget(m_time_label);
+    lay->addLayout(transport);
 
-    m_tagline_edit = new QLineEdit();
-    m_tagline_edit->setMaxLength(80);
-    m_tagline_edit->setPlaceholderText("Optional tagline (e.g. LIVE NOW)");
-    connect(m_tagline_edit, &QLineEdit::textEdited, this, [this](const QString &) {
-        on_recipe_edited(true);
-    });
-    bf->addRow("Tagline", m_tagline_edit);
-
-    m_brand_frame_combo = new QComboBox();
-    m_brand_frame_combo->addItems({"None", "Minimal Line", "Tech Brackets", "Glow Halo", "Pulse Ring"});
-    connect(m_brand_frame_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    bf->addRow("Emblem Frame", m_brand_frame_combo);
-
-    m_logo_scale_slider = new QSlider(Qt::Horizontal);
-    m_logo_scale_slider->setRange(15, 90);
-    m_logo_scale_val = new QLabel("44%");
-    connect(m_logo_scale_slider, &QSlider::valueChanged, this,
-            [this](int) { on_recipe_edited(false); });
-    bf->addRow("Logo Scale", make_slider_row(m_logo_scale_slider, m_logo_scale_val));
-
-    m_logo_anim_combo = new QComboBox();
-    m_logo_anim_combo->addItems({"None", "Pop", "Slide", "Spin", "Glitch In", "Fade Pulse", "Zoom Impact"});
-    connect(m_logo_anim_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    bf->addRow("Logo Animation", m_logo_anim_combo);
-
-    m_logo_glow_slider = new QSlider(Qt::Horizontal);
-    m_logo_glow_slider->setRange(0, 100);
-    m_logo_glow_val = new QLabel("60%");
-    connect(m_logo_glow_slider, &QSlider::valueChanged, this,
-            [this](int) { on_recipe_edited(false); });
-    bf->addRow("Logo Glow", make_slider_row(m_logo_glow_slider, m_logo_glow_val));
-
-    m_logo_sheen_slider = new QSlider(Qt::Horizontal);
-    m_logo_sheen_slider->setRange(0, 100);
-    m_logo_sheen_val = new QLabel("65%");
-    connect(m_logo_sheen_slider, &QSlider::valueChanged, this,
-            [this](int) { on_recipe_edited(false); });
-    bf->addRow("Metallic Sheen", make_slider_row(m_logo_sheen_slider, m_logo_sheen_val));
-    tabs->addTab(tab_brand, "Brand");
-
-    // Tab 4: Audio & Presets
-    auto *tab_audio = new QWidget();
-    auto *af = new QFormLayout(tab_audio);
-    af->setSpacing(12);
-    af->setContentsMargins(14, 16, 14, 14);
-
-    m_sfx_combo = new QComboBox();
-    m_sfx_combo->addItems({"None", "Air Whoosh", "Sub Impact", "Cyber Zap", "VHS Static",
-                           "Shutter Clack", "Grunge Rumble", "Soft Swish", "CRT Zap",
-                           "Glass Shatter", "Custom WAV"});
-    connect(m_sfx_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    af->addRow("SFX Engine", m_sfx_combo);
-
-    auto *wav_row = new QWidget();
-    auto *wav_lay = new QHBoxLayout(wav_row);
-    wav_lay->setContentsMargins(0, 0, 0, 0);
-    m_wav_edit = new QLineEdit();
-    m_wav_edit->setPlaceholderText("Custom .wav (used when Custom WAV selected)");
-    connect(m_wav_edit, &QLineEdit::editingFinished, this, [this]() { on_recipe_edited(false); });
-    auto *browse_wav = new QPushButton("Browse");
-    connect(browse_wav, &QPushButton::clicked, this, [this]() {
-        const QString path =
-            QFileDialog::getOpenFileName(this, "Select WAV Sound Effect", QString(), "WAV Audio (*.wav)");
-        if (!path.isEmpty()) {
-            m_wav_edit->setText(path);
-            m_sfx_combo->setCurrentIndex(10);
-            on_recipe_edited(false);
-        }
-    });
-    wav_lay->addWidget(m_wav_edit, 1);
-    wav_lay->addWidget(browse_wav);
-    af->addRow("Custom WAV", wav_row);
-
-    m_sfx_vol_slider = new QSlider(Qt::Horizontal);
-    m_sfx_vol_slider->setRange(-30, 0);
-    m_sfx_vol_val = new QLabel("-6 dB");
-    connect(m_sfx_vol_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
-    af->addRow("SFX Volume", make_slider_row(m_sfx_vol_slider, m_sfx_vol_val));
-
-    m_sfx_pitch_slider = new QSlider(Qt::Horizontal);
-    m_sfx_pitch_slider->setRange(60, 160);
-    m_sfx_pitch_val = new QLabel("1.00×");
-    connect(m_sfx_pitch_slider, &QSlider::valueChanged, this,
-            [this](int) { on_recipe_edited(false); });
-    af->addRow("SFX Pitch", make_slider_row(m_sfx_pitch_slider, m_sfx_pitch_val));
-
-    m_audio_fade_combo = new QComboBox();
-    m_audio_fade_combo->addItems({"Crossfade", "Fade Out → Fade In", "Hard Cut at Peak"});
-    connect(m_audio_fade_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { on_recipe_edited(false); });
-    af->addRow("Scene Audio", m_audio_fade_combo);
-
-    auto *io_row = new QWidget();
-    auto *io_lay = new QHBoxLayout(io_row);
-    io_lay->setContentsMargins(0, 8, 0, 0);
-    auto *import_btn = new QPushButton("Import Preset .json");
-    auto *export_btn = new QPushButton("Export Preset .json");
-    connect(import_btn, &QPushButton::clicked, this, &StingerStudioDialog::import_preset_json);
-    connect(export_btn, &QPushButton::clicked, this, &StingerStudioDialog::export_preset_json);
-    io_lay->addWidget(import_btn);
-    io_lay->addWidget(export_btn);
-    af->addRow("Shareable File", io_row);
-    tabs->addTab(tab_audio, "Audio");
-
-    body->addWidget(tabs, 4);
-    root->addLayout(body, 1);
-
-    // Footer bar
-    auto *footer = new QHBoxLayout();
-    auto *reset_btn = new QPushButton("Reset");
-    connect(reset_btn, &QPushButton::clicked, this, &StingerStudioDialog::reset_to_default);
-    footer->addWidget(reset_btn);
-
-    m_sync_duration_cb = new QCheckBox("Sync OBS transition duration");
-    m_sync_duration_cb->setChecked(true);
-    footer->addSpacing(10);
-    footer->addWidget(m_sync_duration_cb);
-
-    footer->addStretch(1);
-    auto *apply_btn = new QPushButton("Apply to OBS");
-    connect(apply_btn, &QPushButton::clicked, this, &StingerStudioDialog::apply_to_selected_transition);
-    footer->addWidget(apply_btn);
-
-    auto *ok_btn = new QPushButton("OK");
-    ok_btn->setObjectName("PrimaryBtn");
-    connect(ok_btn, &QPushButton::clicked, this, [this]() {
-        apply_to_selected_transition();
-        close();
-    });
-    footer->addWidget(ok_btn);
-    root->addLayout(footer);
+    auto *scenes = new QHBoxLayout();
+    scenes->setSpacing(8);
+    scenes->addWidget(make_label("Preview from", "Muted"));
+    m_scene_a = new StudioCombo();
+    m_scene_a->setAccessibleName("Preview from scene");
+    m_scene_b = new StudioCombo();
+    m_scene_b->setAccessibleName("Preview to scene");
+    scenes->addWidget(m_scene_a, 1);
+    scenes->addWidget(make_label("to", "Muted"));
+    scenes->addWidget(m_scene_b, 1);
+    for (auto *combo : {m_scene_a, m_scene_b}) {
+        combo->setToolTip("Which picture the preview uses. This never switches scenes in OBS.");
+        connect(combo, &QComboBox::activated, this, [this](int) { apply_preview_scenes(); });
+    }
+    scenes->addSpacing(12);
+    scenes->addWidget(make_label("Duration", "Muted"));
+    m_duration = new QSpinBox();
+    m_duration->setRange(300, 3000);
+    m_duration->setSingleStep(50);
+    m_duration->setSuffix(" ms");
+    m_duration->setKeyboardTracking(false);
+    m_duration->setAccessibleName("Duration");
+    connect(m_duration, &QSpinBox::valueChanged, this, [this](int v) { edit("recommended_duration_ms", v); });
+    m_sync.push_back([this]() { m_duration->setValue(duration_of(m_recipe)); });
+    scenes->addWidget(m_duration);
+    lay->addLayout(scenes);
+    return stage;
 }
 
-void StingerStudioDialog::apply_smoke_theme()
+void StingerStudioDialog::add_tile(StudioTile *tile, const QJsonObject &preset, const QString &style)
+{
+    const int index = static_cast<int>(m_tiles.size());
+    m_tiles.push_back({tile, preset, style, true});
+    connect(tile, &StudioTile::hover_changed, this, [this, index](bool inside) {
+        if (inside)
+            m_hover = index;
+        else if (m_hover == index)
+            m_hover = -1;
+        m_tiles[index].stale = true; // back to its still once the pointer leaves
+        m_hover_primed = false;
+        m_hover_clock.start();
+    });
+}
+
+QWidget *StingerStudioDialog::build_presets_page()
+{
+    const Page page = make_page();
+    auto *actions = new QHBoxLayout();
+    auto *surprise = make_button("Surprise me", "Accent");
+    surprise->setToolTip("Roll a new style, palette and effects. Your logo and tagline stay.");
+    connect(surprise, &QPushButton::clicked, this, &StingerStudioDialog::randomize);
+    actions->addWidget(surprise, 1);
+    auto *import_btn = make_button("Import…");
+    connect(import_btn, &QPushButton::clicked, this, &StingerStudioDialog::import_recipe);
+    actions->addWidget(import_btn);
+    auto *export_btn = make_button("Export…");
+    connect(export_btn, &QPushButton::clicked, this, &StingerStudioDialog::export_recipe);
+    actions->addWidget(export_btn);
+    page.lay->addLayout(actions);
+
+    auto *grid = new QGridLayout();
+    grid->setSpacing(10);
+    const QJsonArray presets =
+        QJsonDocument::fromJson(QByteArray::fromStdString(take_string(stinger_presets_json()))).array();
+    for (int i = 0; i < presets.size(); i++) {
+        const QJsonObject preset = presets[i].toObject();
+        auto *tile = new StudioTile(preset.value("name").toString(), true);
+        tile->setToolTip(preset.value("description").toString());
+        const QString id = preset.value("id").toString();
+        connect(tile, &QAbstractButton::clicked, this, [this, id]() { load_preset(id); });
+        add_tile(tile, preset, preset.value("recipe").toObject().value("style").toString());
+        grid->addWidget(tile, i / 2, i % 2);
+    }
+    page.lay->addLayout(grid);
+    page.lay->addStretch(1);
+    return page.area;
+}
+
+QWidget *StingerStudioDialog::build_style_page()
+{
+    const Page page = make_page();
+    auto *grid = new QGridLayout();
+    grid->setSpacing(6);
+    for (int i = 0; i < StingerRenderer::kStyles; i++) {
+        const QString id = kStyles[i].id;
+        auto *tile = new StudioTile(kStyles[i].name, false);
+        connect(tile, &QAbstractButton::clicked, this, [this, id]() {
+            edit("style", id);
+            recipe_changed(true); // also restores the check mark when the current style is clicked again
+            restart();
+        });
+        add_tile(tile, {}, id);
+        grid->addWidget(tile, i / 4, i % 4);
+        m_sync.push_back([this, tile, id]() { tile->setChecked(m_recipe.value("style").toString() == id); });
+    }
+    page.lay->addLayout(grid);
+
+    QLabel *shape = make_label("Shape", "Heading");
+    page.lay->addSpacing(8);
+    page.lay->addWidget(shape);
+    m_angle_row = add_slider(page.lay, "angle_deg", "Angle", "", 0, 360, 1.0, [](int v) { return QString("%1°").arg(v); });
+    m_layers_row = add_slider(page.lay, "layers", "Layers", "", 1, 5, 1.0, [](int v) { return QString::number(v); });
+    m_softness_row = add_percent(page.lay, "softness", "Edge softness", "From razor sharp to feathered.");
+    m_iris_row = add_choice(page.lay, "iris_sides", "Opening", {"0", "3", "4", "6", "8"},
+                            {"Circle", "Triangle", "Diamond", "Hexagon", "Octagon"});
+    // Only show what the chosen style reacts to, worded for that style.
+    m_sync.push_back([this, shape]() {
+        const StyleInfo &s = kStyles[style_index(m_recipe.value("style").toString())];
+        auto show = [](QWidget *row, const char *label) {
+            row->setVisible(label != nullptr);
+            if (label)
+                row->findChild<QLabel *>("RowLabel")->setText(label);
+        };
+        show(m_angle_row, s.angle);
+        show(m_layers_row, s.layers);
+        m_softness_row->setVisible(s.softness);
+        m_iris_row->setVisible(!strcmp(s.id, "geometric_iris"));
+        shape->setVisible(s.angle || s.layers || s.softness);
+    });
+
+    add_heading(page.lay, "Timing");
+    add_choice(page.lay, "easing", "Movement", {"snappy_expo", "back_overshoot", "smooth_cubic", "elastic", "linear"},
+               {"Snappy", "Overshoot", "Smooth", "Elastic", "Constant speed"});
+    add_slider(page.lay, "hold_ms", "Logo hold",
+               "How long the screen stays covered. You can also drag the blue edges on the timeline.", 0, 1000, 1.0,
+               [](int v) { return QString("%1 ms").arg(v); });
+    add_slider(page.lay, "cut_point", "Cut point",
+               "When OBS swaps the scenes behind the cover. You can also drag the amber marker on the timeline.", 25, 75,
+               0.01, [](int v) { return QString("%1%").arg(v); });
+    page.lay->addStretch(1);
+    return page.area;
+}
+
+QWidget *StingerStudioDialog::build_effects_page()
+{
+    const Page page = make_page();
+    add_heading(page.lay, "Motion");
+    add_percent(page.lay, "fx_motion_blur", "Motion blur", "Shutter blur on everything that moves.");
+    add_percent(page.lay, "fx_camera", "Camera punch", "Push-in and impact shake when the cover lands.");
+    add_heading(page.lay, "Light");
+    add_percent(page.lay, "fx_glow", "Glow", "How brightly edges burn and bloom.");
+    add_percent(page.lay, "fx_anamorphic", "Lens streaks", "Horizontal flares from bright highlights.");
+    add_percent(page.lay, "fx_particles", "Sparks and dust", "Sparks from the impact and dust in the air.");
+    add_heading(page.lay, "Lens and tape");
+    add_percent(page.lay, "fx_chromatic", "Colour fringing", "Lens dispersion towards the corners.");
+    add_percent(page.lay, "fx_grunge", "Film grain", "Grain, scratches and wear.");
+    add_percent(page.lay, "fx_halftone", "Halftone", "Printed dot pattern in the panels.");
+    add_percent(page.lay, "fx_glitch", "Glitch", "Bursts of displaced blocks.");
+    add_percent(page.lay, "fx_vhs", "VHS", "Tracking errors, wobble, scanlines and chroma bleed.");
+    page.lay->addSpacing(6);
+    auto *off = make_button("Turn all effects off");
+    connect(off, &QPushButton::clicked, this, [this]() {
+        QJsonObject r = m_recipe;
+        for (const QString &key : m_recipe.keys()) {
+            if (key.startsWith("fx_"))
+                r[key] = 0.0;
+        }
+        replace_recipe(r, true);
+    });
+    page.lay->addWidget(off, 0, Qt::AlignLeft);
+    page.lay->addWidget(make_label("Double-click any slider to reset it.", "Muted"));
+    page.lay->addStretch(1);
+    return page.area;
+}
+
+QWidget *StingerStudioDialog::build_brand_page()
+{
+    const Page page = make_page();
+    add_heading(page.lay, "Colours");
+    auto *swatches = new QGridLayout();
+    swatches->setSpacing(6);
+    int n = 0;
+    for (const Palette &pal : kPalettes) {
+        auto *chip = new StudioSwatch(pal.name, QColor(pal.primary), QColor(pal.secondary), QColor(pal.accent));
+        connect(chip, &QAbstractButton::clicked, this, [this, pal]() {
+            QJsonObject r = m_recipe;
+            r["primary_color"] = pal.primary;
+            r["secondary_color"] = pal.secondary;
+            r["accent_color"] = pal.accent;
+            replace_recipe(r, true);
+        });
+        swatches->addWidget(chip, n / 5, n % 5);
+        n++;
+    }
+    page.lay->addLayout(swatches);
+    auto *colors = new QHBoxLayout();
+    colors->setSpacing(8);
+    colors->addWidget(add_color("primary_color", "Base"), 1);
+    colors->addWidget(add_color("secondary_color", "Panels"), 1);
+    colors->addWidget(add_color("accent_color", "Accent"), 1);
+    page.lay->addLayout(colors);
+
+    add_heading(page.lay, "Logo");
+    auto *file_row = new QWidget();
+    auto *file_lay = new QHBoxLayout(file_row);
+    file_lay->setContentsMargins(0, 0, 0, 0);
+    file_lay->setSpacing(6);
+    m_logo_edit = new QLineEdit();
+    m_logo_edit->setPlaceholderText("No image");
+    m_logo_edit->setAccessibleName("Logo image file");
+    connect(m_logo_edit, &QLineEdit::editingFinished, this,
+            [this]() { edit("logo_path", m_logo_edit->text().trimmed()); });
+    m_sync.push_back([this]() { m_logo_edit->setText(m_recipe.value("logo_path").toString()); });
+    file_lay->addWidget(m_logo_edit, 1);
+    auto *browse = make_button("Browse…");
+    browse->setToolTip("PNG with a transparent background works best.");
+    connect(browse, &QPushButton::clicked, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(this, "Choose a logo", m_recipe.value("logo_path").toString(),
+                                                          "Images (*.png *.webp *.jpg *.jpeg *.bmp)");
+        if (path.isEmpty())
+            return;
+        edit("logo_path", path, true);
+        restart();
+    });
+    file_lay->addWidget(browse);
+    auto *clear = make_button("Clear");
+    connect(clear, &QPushButton::clicked, this, [this]() { edit("logo_path", QString(), true); });
+    file_lay->addWidget(clear);
+    page.lay->addWidget(labelled_row("Image", file_row));
+    m_logo_error = make_label("This image can't be opened. Check that the file is still there.", "Error");
+    m_logo_error->setWordWrap(true);
+    page.lay->addWidget(m_logo_error);
+
+    auto *tagline = new QLineEdit();
+    tagline->setMaxLength(80);
+    tagline->setPlaceholderText("LIVE NOW");
+    tagline->setAccessibleName("Tagline");
+    connect(tagline, &QLineEdit::textEdited, this, [this](const QString &text) { edit("tagline", text); });
+    m_sync.push_back([this, tagline]() {
+        if (tagline->text() != m_recipe.value("tagline").toString())
+            tagline->setText(m_recipe.value("tagline").toString());
+    });
+    page.lay->addWidget(labelled_row("Tagline", tagline));
+    m_sample_logo = new StudioCheck("Preview with a sample logo until I add mine");
+    m_sample_logo->setToolTip("Only in this window. OBS never shows the sample.");
+    m_sample_logo->setChecked(true);
+    connect(m_sample_logo, &QCheckBox::toggled, this, [this]() { rebuild_brand(); });
+    page.lay->addWidget(m_sample_logo);
+
+    add_heading(page.lay, "Presentation");
+    add_choice(page.lay, "logo_anim", "Entrance",
+               {"none", "pop", "slide", "spin", "glitch_in", "fade_pulse", "zoom_impact"},
+               {"None", "Pop", "Slide up", "Spin", "Glitch in", "Fade and pulse", "Zoom impact"});
+    add_choice(page.lay, "brand_frame", "Frame", {"none", "minimal_line", "tech_brackets", "glow_halo", "pulse_ring"},
+               {"None", "Drawn lines", "Tech brackets", "Glow halo", "Pulse ring"});
+    add_slider(page.lay, "logo_scale", "Size", "", 15, 90, 0.01, [](int v) { return QString("%1%").arg(v); });
+    add_percent(page.lay, "logo_glow", "Logo glow", "");
+    add_percent(page.lay, "logo_sheen", "Light sweep", "A highlight that runs across the logo during the hold.");
+    page.lay->addStretch(1);
+    return page.area;
+}
+
+QWidget *StingerStudioDialog::build_sound_page()
+{
+    const Page page = make_page();
+    add_heading(page.lay, "Sound effect");
+    add_choice(page.lay, "sfx_kind", "Sound",
+               {"none", "air_whoosh", "sub_impact", "cyber_zap", "vhs_static", "shutter_clack", "grunge_rumble",
+                "soft_swish", "crt_zap", "glass_shatter", "custom_wav"},
+               {"None", "Air whoosh", "Sub impact", "Cyber zap", "VHS static", "Shutter clack", "Grunge rumble",
+                "Soft swish", "CRT zap", "Glass shatter", "My own WAV file"});
+    auto *file_row = new QWidget();
+    auto *file_lay = new QHBoxLayout(file_row);
+    file_lay->setContentsMargins(0, 0, 0, 0);
+    file_lay->setSpacing(6);
+    auto *wav = new QLineEdit();
+    wav->setAccessibleName("WAV file");
+    connect(wav, &QLineEdit::editingFinished, this, [this, wav]() { edit("sfx_custom_wav_path", wav->text().trimmed()); });
+    m_sync.push_back([this, wav]() { wav->setText(m_recipe.value("sfx_custom_wav_path").toString()); });
+    file_lay->addWidget(wav, 1);
+    auto *browse = make_button("Browse…");
+    connect(browse, &QPushButton::clicked, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(this, "Choose a sound", QString(), "WAV audio (*.wav)");
+        if (!path.isEmpty())
+            edit("sfx_custom_wav_path", path, true);
+    });
+    file_lay->addWidget(browse);
+    m_wav_row = labelled_row("WAV file", file_row);
+    page.lay->addWidget(m_wav_row);
+    m_sync.push_back([this]() { m_wav_row->setVisible(m_recipe.value("sfx_kind").toString() == "custom_wav"); });
+    add_slider(page.lay, "sfx_volume_db", "Volume", "", -30, 0, 1.0, [](int v) { return QString("%1 dB").arg(v); });
+    add_slider(page.lay, "sfx_pitch", "Pitch", "", 60, 160, 0.01,
+               [](int v) { return QString("%1×").arg(v / 100.0, 0, 'f', 2); });
+    auto *listen = make_button("Play sound");
+    connect(listen, &QPushButton::clicked, this, &StingerStudioDialog::play_sfx);
+    page.lay->addWidget(listen, 0, Qt::AlignLeft);
+
+    add_heading(page.lay, "Scene audio");
+    add_choice(page.lay, "audio_fade_mode", "Between scenes", {"crossfade", "fade_out_fade_in", "cut_at_peak"},
+               {"Crossfade", "Fade out, then in", "Switch at the cut"});
+    page.lay->addStretch(1);
+    return page.area;
+}
+
+QWidget *StingerStudioDialog::build_footer()
+{
+    auto *bar = new QWidget();
+    auto *lay = new QHBoxLayout(bar);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(8);
+    auto *reset = make_button("Start over");
+    reset->setToolTip("Back to the default stinger. You can undo this.");
+    connect(reset, &QPushButton::clicked, this, [this]() { replace_recipe(m_defaults, true); });
+    lay->addWidget(reset);
+    lay->addStretch(1);
+    m_sync_duration = new StudioCheck("Also set this duration in OBS");
+    m_sync_duration->setChecked(true);
+    lay->addWidget(m_sync_duration);
+    lay->addSpacing(8);
+    auto *close_btn = make_button("Close");
+    connect(close_btn, &QPushButton::clicked, this, &QWidget::close);
+    lay->addWidget(close_btn);
+    auto *apply = make_button("Apply to OBS", "Primary");
+    connect(apply, &QPushButton::clicked, this, [this]() { apply_to_obs(); });
+    lay->addWidget(apply);
+    return bar;
+}
+
+void StingerStudioDialog::apply_theme()
 {
     setStyleSheet(R"(
-        QDialog { background: #0B0C0E; color: #ECEDEF; font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif; font-size: 13px; }
-        QLabel#TitleLabel { font-size: 15px; font-weight: 700; color: #ECEDEF; letter-spacing: 0.6px; }
-        QLabel#VersionChip { background: #1E2024; color: #A4A7AE; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; }
-        QLabel#StatusBadge { background: rgba(60, 160, 255, 0.14); color: #3CA0FF; border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 600; }
-        QLabel#MutedLabel { color: #7C8088; font-size: 12px; }
-        QLabel#MonoValue { color: #A4A7AE; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
-        QGroupBox { background: #111215; border: 1px solid rgba(255,255,255,0.07); border-radius: 10px; margin-top: 8px; font-size: 12px; font-weight: 600; color: #A4A7AE; padding-top: 8px; }
-        QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; }
+        QDialog { background: #0B0C0E; }
+        QWidget { color: #ECEDEF; font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif; font-size: 13px; }
+        QWidget#PageBody, QScrollArea { background: transparent; border: none; }
+        QToolTip { background: #1E2024; color: #ECEDEF; border: 1px solid #3A3D44; padding: 5px 7px; }
+        QLabel#Title { font-size: 16px; font-weight: 700; }
+        QLabel#Heading { font-weight: 700; }
+        QLabel#Muted, QLabel#RowLabel, QCheckBox { color: #A4A7AE; }
+        QLabel#Mono { color: #A4A7AE; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+        QLabel#Error { color: #FF8A94; }
+        QLabel#Status { padding: 3px 9px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+        QLabel#Status[tone="info"] { background: transparent; color: #A4A7AE; }
+        QLabel#Status[tone="edit"] { background: rgba(240,179,90,0.15); color: #F0B35A; }
+        QLabel#Status[tone="good"] { background: rgba(52,211,153,0.15); color: #4FDDAA; }
         QTabWidget::pane { background: #111215; border: 1px solid rgba(255,255,255,0.07); border-radius: 10px; top: -1px; }
-        QTabBar::tab { background: transparent; color: #A4A7AE; padding: 8px 16px; border-top-left-radius: 8px; border-top-right-radius: 8px; font-weight: 600; }
-        QTabBar::tab:selected { background: #111215; color: #ECEDEF; border: 1px solid rgba(255,255,255,0.07); border-bottom: none; }
-        QTabBar::tab:hover:!selected { color: #ECEDEF; background: rgba(255,255,255,0.04); }
-        QPushButton { background: #17181C; color: #ECEDEF; border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; padding: 6px 12px; font-weight: 500; }
-        QPushButton:hover { background: #1E2024; }
-        QPushButton#PresetCard { font-size: 11px; padding: 6px 4px; border-radius: 7px; }
-        QPushButton#PrimaryBtn { background: #3CA0FF; color: #06121F; border: none; font-weight: 700; padding: 6px 20px; }
-        QPushButton#PrimaryBtn:hover { background: #5CB0FF; }
-        QComboBox, QSpinBox, QLineEdit { background: #17181C; color: #ECEDEF; border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; padding: 5px 9px; }
-        QComboBox:hover, QSpinBox:hover, QLineEdit:hover { background: #1E2024; }
-        QComboBox::drop-down { border: none; width: 20px; }
-        QComboBox QAbstractItemView { background: #17181C; color: #ECEDEF; border: 1px solid rgba(255,255,255,0.14); selection-background-color: #3CA0FF; selection-color: #06121F; }
-        QCheckBox { color: #A4A7AE; spacing: 7px; }
-        QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.22); background: #17181C; }
+        QTabBar::tab { background: transparent; color: #A4A7AE; padding: 8px 15px; font-weight: 600; border-bottom: 2px solid transparent; }
+        QTabBar::tab:selected { color: #ECEDEF; border-bottom: 2px solid #3CA0FF; }
+        QTabBar::tab:hover:!selected { color: #ECEDEF; }
+        QPushButton { background: #1B1D21; border: 1px solid rgba(255,255,255,0.11); border-radius: 7px; padding: 6px 13px; font-weight: 500; }
+        QPushButton:hover { background: #26292F; }
+        QPushButton:pressed { background: #15161A; }
+        QPushButton:focus { border-color: #3CA0FF; }
+        QPushButton:disabled { color: #5C6068; background: #131417; border-color: rgba(255,255,255,0.05); }
+        QPushButton#Segment { padding: 6px 9px; border-color: transparent; background: transparent; color: #A4A7AE; }
+        QPushButton#Segment:checked { background: #26292F; color: #ECEDEF; }
+        QPushButton#Segment:focus { border-color: #3CA0FF; }
+        QPushButton#Accent { background: rgba(60,160,255,0.16); border-color: rgba(60,160,255,0.45); color: #A9D5FF; font-weight: 600; }
+        QPushButton#Accent:hover { background: rgba(60,160,255,0.26); }
+        QPushButton#Primary { background: #3CA0FF; color: #06121F; border: 1px solid #3CA0FF; font-weight: 700; padding: 6px 20px; }
+        QPushButton#Primary:hover { background: #66B5FF; }
+        QPushButton#Primary:focus { border-color: #FFFFFF; }
+        QComboBox, QSpinBox, QLineEdit { background: #1B1D21; border: 1px solid rgba(255,255,255,0.11); border-radius: 7px; padding: 5px 9px; min-height: 18px; selection-background-color: #3CA0FF; selection-color: #06121F; }
+        QComboBox:hover, QSpinBox:hover, QLineEdit:hover { background: #212429; }
+        QComboBox:focus, QSpinBox:focus, QLineEdit:focus { border-color: #3CA0FF; }
+        QComboBox:disabled { color: #A4A7AE; background: #131417; }
+        QComboBox::drop-down { border: none; width: 22px; }
+        QComboBox QAbstractItemView { background: #1B1D21; border: 1px solid #3A3D44; selection-background-color: #3CA0FF; selection-color: #06121F; }
+        QCheckBox { spacing: 7px; }
+        QCheckBox:hover { color: #ECEDEF; }
+        QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.28); background: #1B1D21; }
         QCheckBox::indicator:checked { background: #3CA0FF; border-color: #3CA0FF; }
-        QSlider::groove:horizontal { height: 4px; background: rgba(255,255,255,0.12); border-radius: 2px; }
+        QCheckBox::indicator:focus { border-color: #FFFFFF; }
+        QSlider { min-height: 20px; }
+        QSlider::groove:horizontal { height: 4px; background: rgba(255,255,255,0.13); border-radius: 2px; }
         QSlider::sub-page:horizontal { background: #3CA0FF; border-radius: 2px; }
-        QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; background: #ECEDEF; border-radius: 7px; border: 2px solid #3CA0FF; }
+        QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; background: #ECEDEF; border-radius: 7px; }
+        QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus { background: #8CC8FF; }
+        QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+        QScrollBar::handle:vertical { background: rgba(255,255,255,0.18); border-radius: 3px; min-height: 30px; }
+        QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.32); }
+        QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page { background: none; height: 0; }
     )");
 }
 
-void StingerStudioDialog::refresh_transitions(obs_source_t *focus_transition)
+// ------------------------------------------------------------------ bound controls
+
+QWidget *StingerStudioDialog::add_slider(QVBoxLayout *page, const QString &key, const QString &label,
+                                         const QString &tip, int lo, int hi, double scale,
+                                         const std::function<QString(int)> &text)
 {
-    m_updating_ui = true;
-    m_transition_combo->clear();
-    m_transition_names.clear();
+    auto *slider = new StudioSlider();
+    slider->setRange(lo, hi);
+    slider->setAccessibleName(label);
+    auto *value = make_label("", "Mono");
+    value->setFixedWidth(56);
+    value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    auto *content = new QWidget();
+    auto *lay = new QHBoxLayout(content);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->addWidget(slider, 1);
+    lay->addWidget(value);
+    QWidget *row = labelled_row(label, content);
+    if (!tip.isEmpty())
+        row->setToolTip(tip);
+    page->addWidget(row);
 
-    QString focus_name;
-    if (focus_transition) {
-        const char *fn = obs_source_get_name(focus_transition);
-        if (fn)
-            focus_name = QString::fromUtf8(fn);
-    }
+    auto position = [scale](const QJsonValue &v) { return static_cast<int>(std::lround(v.toDouble() / scale)); };
+    slider->set_default(position(m_defaults.value(key)));
+    connect(slider, &QSlider::valueChanged, this, [this, key, scale, value, text](int v) {
+        value->setText(text(v));
+        edit(key, scale == 1.0 ? static_cast<double>(v) : std::round(v * scale * 100.0) / 100.0);
+    });
+    m_sync.push_back([this, key, slider, value, text, position]() {
+        slider->setValue(position(m_recipe.value(key)));
+        value->setText(text(slider->value()));
+    });
+    return row;
+}
 
-    struct obs_frontend_source_list list{};
-    obs_frontend_get_transitions(&list);
-    int select_idx = 0;
-    for (size_t i = 0; i < list.sources.num; i++) {
-        obs_source_t *src = list.sources.array[i];
-        if (!src)
-            continue;
-        const char *id = obs_source_get_id(src);
-        const char *name = obs_source_get_name(src);
-        if (id && strcmp(id, STINGER_SOURCE_ID) == 0 && name) {
-            QString qname = QString::fromUtf8(name);
-            if (!focus_name.isEmpty() && qname == focus_name)
-                select_idx = m_transition_names.size();
-            m_transition_names.push_back(qname);
-            m_transition_combo->addItem(qname);
-        }
-    }
-    obs_frontend_source_list_free(&list);
+QWidget *StingerStudioDialog::add_percent(QVBoxLayout *page, const QString &key, const QString &label,
+                                          const QString &tip)
+{
+    return add_slider(page, key, label, tip, 0, 100, 0.01,
+                      [](int v) { return v ? QString("%1%").arg(v) : QString("Off"); });
+}
 
-    if (m_transition_names.isEmpty()) {
-        m_status_badge->setText("Add via Scene Transitions → + → Stinger Studio");
-        m_status_badge->setStyleSheet(
-            "background: rgba(160,60,255,0.18); color: #B978FF; border-radius: 6px; padding: 3px 10px; font-size: 11px; font-weight: 600;");
+QWidget *StingerStudioDialog::add_choice(QVBoxLayout *page, const QString &key, const QString &label,
+                                         const QStringList &ids, const QStringList &names)
+{
+    auto *combo = new StudioCombo();
+    combo->addItems(names);
+    combo->setMaxVisibleItems(12);
+    combo->setAccessibleName(label);
+    QWidget *row = labelled_row(label, combo);
+    page->addWidget(row);
+    connect(combo, &QComboBox::currentIndexChanged, this, [this, key, ids](int i) {
+        if (m_syncing || i < 0)
+            return;
+        bool number = false;
+        const int n = ids[i].toInt(&number);
+        edit(key, number ? QJsonValue(n) : QJsonValue(ids[i]), true);
+        restart(); // show, or sound, the choice from the top
+    });
+    m_sync.push_back([this, key, combo, ids]() {
+        const QJsonValue v = m_recipe.value(key);
+        const auto at = ids.indexOf(v.isString() ? v.toString() : QString::number(v.toInt()));
+        combo->setCurrentIndex(std::max(0, static_cast<int>(at)));
+    });
+    return row;
+}
+
+QPushButton *StingerStudioDialog::add_color(const QString &key, const QString &label)
+{
+    auto *b = make_button(label);
+    b->setAccessibleName(label + " colour");
+    connect(b, &QPushButton::clicked, this, [this, key]() { pick_color(key); });
+    m_sync.push_back([this, b, key, label]() {
+        const QColor c(m_recipe.value(key).toString());
+        const bool light = c.red() * 0.299 + c.green() * 0.587 + c.blue() * 0.114 > 140;
+        b->setText(QString("%1\n%2").arg(label, c.name().toUpper()));
+        b->setStyleSheet(QString("QPushButton { background: %1; color: %2; border: 1px solid rgba(255,255,255,0.25); } "
+                                 "QPushButton:focus { border-color: #FFFFFF; }")
+                             .arg(c.name(), light ? "#0B0C0E" : "#ECEDEF"));
+    });
+    return b;
+}
+
+void StingerStudioDialog::pick_color(const QString &key)
+{
+    const QJsonObject before = m_recipe;
+    const auto undo = m_undo, redo = m_redo;
+    const bool dirty = m_dirty;
+    QColorDialog dialog(QColor(m_recipe.value(key).toString()), this);
+    dialog.setWindowTitle("Choose a colour");
+    dialog.setOption(QColorDialog::DontUseNativeDialog); // the native one cannot update live
+    connect(&dialog, &QColorDialog::currentColorChanged, this,
+            [this, key](const QColor &c) { edit(key, c.name().toUpper(), true); });
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    // However many colours were tried, the visit is one undo step, or none if cancelled.
+    m_undo = undo;
+    m_redo = redo;
+    m_last_key.clear();
+    if (accepted && m_recipe != before) {
+        m_undo.push_back(before);
+        m_redo.clear();
     } else {
-        m_transition_combo->setCurrentIndex(select_idx);
-        m_status_badge->setText(QString("%1 active").arg(m_transition_names.size()));
-        m_status_badge->setStyleSheet(
-            "background: rgba(60,160,255,0.14); color: #3CA0FF; border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 600;");
-        obs_source_t *src = find_transition_by_name(m_transition_names[select_idx]);
-        if (src) {
-            std::string json = stinger_get_source_recipe_json(src);
-            obs_source_release(src);
-            m_recipe = QJsonDocument::fromJson(QByteArray::fromStdString(json)).object();
+        m_recipe = before;
+        m_dirty = dirty;
+        if (!dirty)
+            set_status("", "info");
+    }
+    recipe_changed(true);
+}
+
+// ------------------------------------------------------------------ recipe
+
+void StingerStudioDialog::push_undo(const QString &key)
+{
+    // A drag is one undo step, not a hundred.
+    const bool same_gesture = !key.isEmpty() && key == m_last_key && m_last_edit.isValid() && m_last_edit.elapsed() < 800;
+    if (!same_gesture) {
+        m_undo.push_back(m_recipe);
+        if (m_undo.size() > 100)
+            m_undo.removeFirst();
+    }
+    m_redo.clear();
+    m_last_key = key;
+    m_last_edit.start();
+}
+
+void StingerStudioDialog::edit(const QString &key, const QJsonValue &value, bool sync_controls)
+{
+    if (m_syncing || m_recipe.value(key) == value)
+        return;
+    push_undo(key);
+    m_recipe[key] = value;
+    set_dirty(true);
+    recipe_changed(sync_controls);
+    if (key == "logo_path" || key == "tagline")
+        rebuild_brand();
+}
+
+void StingerStudioDialog::replace_recipe(const QJsonObject &recipe, bool undoable)
+{
+    if (undoable) {
+        push_undo(QString());
+        set_dirty(true);
+    }
+    m_recipe = parse(take_string(stinger_validate_recipe_json(serialize(recipe).c_str())));
+    recipe_changed(true);
+    rebuild_brand();
+}
+
+void StingerStudioDialog::step_history(QVector<QJsonObject> &from, QVector<QJsonObject> &to)
+{
+    if (from.isEmpty())
+        return;
+    to.push_back(m_recipe);
+    m_recipe = from.takeLast();
+    m_last_key.clear();
+    mark_preset(QString());
+    set_dirty(true);
+    recipe_changed(true);
+    rebuild_brand();
+}
+
+void StingerStudioDialog::recipe_changed(bool sync_controls)
+{
+    m_json = take_string(stinger_validate_recipe_json(serialize(m_recipe).c_str()));
+    if (sync_controls) {
+        m_syncing = true;
+        for (const auto &sync : m_sync)
+            sync();
+        m_syncing = false;
+    }
+    StingerFrameUniforms u{};
+    stinger_compute_uniforms(m_json.c_str(), 0.0f, duration_of(m_recipe), &u);
+    m_timeline->set_timing(u.hold_start, u.hold_end, u.cut_point, duration_of(m_recipe));
+    m_undo_btn->setEnabled(!m_undo.isEmpty());
+    m_redo_btn->setEnabled(!m_redo.isEmpty());
+    m_frame_stale = true;
+    m_settle_timer.start();
+}
+
+void StingerStudioDialog::rebuild_brand()
+{
+    const QString logo = m_recipe.value("logo_path").toString().trimmed();
+    QImage brand = stinger_build_brand_image(logo, m_recipe.value("tagline").toString());
+    m_logo_error->setVisible(!logo.isEmpty() && !QImageReader(logo).canRead());
+    m_sample_logo->setVisible(brand.isNull());
+    if (brand.isNull() && m_sample_logo->isChecked())
+        brand = sample_logo();
+    for (auto *engine : {m_engine.get(), m_tile_engine.get()}) {
+        if (engine)
+            engine->set_brand(brand);
+    }
+    m_frame_stale = true;
+}
+
+// Presets change the look, never the user's own artwork, words or sound file.
+QJsonObject StingerStudioDialog::keep_brand(QJsonObject recipe) const
+{
+    for (const char *key : {"logo_path", "tagline", "sfx_custom_wav_path"})
+        recipe[key] = m_recipe.value(key);
+    return recipe;
+}
+
+void StingerStudioDialog::mark_preset(const QString &id)
+{
+    for (const auto &tile : m_tiles) {
+        if (!tile.preset.isEmpty())
+            tile.widget->setChecked(tile.preset.value("id").toString() == id);
+    }
+}
+
+void StingerStudioDialog::load_preset(const QString &id)
+{
+    for (const auto &tile : m_tiles) {
+        if (tile.preset.value("id").toString() == id && !tile.preset.isEmpty()) {
+            replace_recipe(keep_brand(tile.preset.value("recipe").toObject()), true);
+            break;
         }
     }
-    m_updating_ui = false;
-    sync_widgets_from_recipe();
-    m_brand_image = stinger_build_brand_image(m_recipe.value("logo_path").toString(),
-                                              m_recipe.value("tagline").toString());
-    render_preview_now();
+    mark_preset(id);
+    restart();
 }
 
-void StingerStudioDialog::load_recipe_object(const QJsonObject &obj, bool rebuild_brand)
+void StingerStudioDialog::randomize()
 {
-    std::string raw = QJsonDocument(obj).toJson(QJsonDocument::Compact).toStdString();
-    std::string validated = take_cstr(stinger_validate_recipe_json(raw.c_str()));
-    m_recipe = QJsonDocument::fromJson(QByteArray::fromStdString(validated)).object();
-    sync_widgets_from_recipe();
-    if (rebuild_brand) {
-        m_brand_image = stinger_build_brand_image(m_recipe.value("logo_path").toString(),
-                                                  m_recipe.value("tagline").toString());
-    }
-    render_preview_now();
+    auto *rng = QRandomGenerator::global();
+    auto between = [rng](double lo, double hi) {
+        return std::round((lo + rng->generateDouble() * (hi - lo)) * 100.0) / 100.0;
+    };
+    auto chance = [rng](double p) { return rng->generateDouble() < p; };
+    auto pick = [rng](const QStringList &list) { return list[rng->bounded(static_cast<int>(list.size()))]; };
+
+    int style = rng->bounded(StingerRenderer::kStyles - 1); // never the current one
+    if (style >= style_index(m_recipe.value("style").toString()))
+        style++;
+    const Palette &pal = kPalettes[rng->bounded(static_cast<int>(std::size(kPalettes)))];
+
+    QJsonObject r = keep_brand(m_defaults);
+    r["style"] = kStyles[style].id;
+    r["primary_color"] = pal.primary;
+    r["secondary_color"] = pal.secondary;
+    r["accent_color"] = pal.accent;
+    r["easing"] = pick({"snappy_expo", "snappy_expo", "back_overshoot", "smooth_cubic"});
+    r["angle_deg"] = rng->bounded(0, 40) + (chance(0.3) ? 180 : 0);
+    r["layers"] = rng->bounded(2, 6);
+    r["softness"] = between(0.02, 0.14);
+    r["iris_sides"] = pick({"0", "3", "4", "6", "8"}).toInt();
+    r["fx_motion_blur"] = between(0.35, 0.80);
+    r["fx_camera"] = between(0.20, 0.90);
+    r["fx_glow"] = between(0.50, 0.85);
+    r["fx_anamorphic"] = between(0.10, 0.65);
+    r["fx_particles"] = between(0.10, 0.65);
+    r["fx_chromatic"] = between(0.05, 0.35);
+    r["fx_grunge"] = between(0.05, 0.40);
+    r["fx_halftone"] = chance(0.15) ? between(0.10, 0.30) : 0.0;
+    r["fx_glitch"] = chance(0.20) ? between(0.15, 0.55) : 0.0;
+    r["fx_vhs"] = chance(0.15) ? between(0.20, 0.60) : 0.0;
+    r["logo_anim"] = pick({"pop", "slide", "spin", "glitch_in", "fade_pulse", "zoom_impact"});
+    r["brand_frame"] = pick({"none", "minimal_line", "tech_brackets", "glow_halo", "pulse_ring"});
+    r["sfx_kind"] = kStyles[style].sfx;
+    const int hold = rng->bounded(26, 52) * 10;
+    r["hold_ms"] = hold;
+    r["recommended_duration_ms"] = (hold + rng->bounded(950, 1300)) / 50 * 50;
+    replace_recipe(r, true);
+    mark_preset(QString());
+    restart();
 }
 
-QJsonObject StingerStudioDialog::current_recipe_object() const
+// ------------------------------------------------------------------ playback
+
+void StingerStudioDialog::set_playing(bool playing)
 {
-    QJsonObject o;
-    o["schema_version"] = 2;
-    o["style"] = style_id_from_index(m_style_combo->currentIndex());
-    o["easing"] = easing_id_from_index(m_easing_combo->currentIndex());
-    o["primary_color"] = m_col_primary;
-    o["secondary_color"] = m_col_secondary;
-    o["accent_color"] = m_col_accent;
-    o["angle_deg"] = m_angle_slider->value();
-    o["layers"] = m_layers_spin->value();
-    o["softness"] = m_softness_slider->value() / 100.0;
-    o["cut_point"] = m_cut_slider->value() / 100.0;
-    o["iris_sides"] = iris_sides_from_index(m_iris_combo->currentIndex());
-    o["hold_ms"] = m_hold_slider->value();
-    o["fx_glitch"] = m_glitch_slider->value() / 100.0;
-    o["fx_vhs"] = m_vhs_slider->value() / 100.0;
-    o["fx_chromatic"] = m_chroma_slider->value() / 100.0;
-    o["fx_grunge"] = m_grunge_slider->value() / 100.0;
-    o["fx_glow"] = m_glow_slider->value() / 100.0;
-    o["fx_anamorphic"] = m_anamorphic_slider->value() / 100.0;
-    o["fx_halftone"] = m_halftone_slider->value() / 100.0;
-    o["fx_particles"] = m_particles_slider->value() / 100.0;
-    o["logo_path"] = m_logo_edit->text().trimmed();
-    o["logo_scale"] = m_logo_scale_slider->value() / 100.0;
-    o["logo_anim"] = logo_anim_id_from_index(m_logo_anim_combo->currentIndex());
-    o["brand_frame"] = frame_id_from_index(m_brand_frame_combo->currentIndex());
-    o["logo_glow"] = m_logo_glow_slider->value() / 100.0;
-    o["logo_sheen"] = m_logo_sheen_slider->value() / 100.0;
-    o["tagline"] = m_tagline_edit->text().trimmed();
-    o["sfx_kind"] = sfx_id_from_index(m_sfx_combo->currentIndex());
-    o["sfx_custom_wav_path"] = m_wav_edit->text().trimmed();
-    o["sfx_volume_db"] = m_sfx_vol_slider->value();
-    o["sfx_pitch"] = m_sfx_pitch_slider->value() / 100.0;
-    o["audio_fade_mode"] = fade_id_from_index(m_audio_fade_combo->currentIndex());
-    o["recommended_duration_ms"] = m_duration_spin->value();
-    return o;
-}
-
-std::string StingerStudioDialog::current_recipe_json() const
-{
-    std::string raw =
-        QJsonDocument(current_recipe_object()).toJson(QJsonDocument::Compact).toStdString();
-    return take_cstr(stinger_validate_recipe_json(raw.c_str()));
-}
-
-void StingerStudioDialog::sync_widgets_from_recipe()
-{
-    m_updating_ui = true;
-    m_style_combo->setCurrentIndex(index_from_style_id(m_recipe.value("style").toString()));
-    m_easing_combo->setCurrentIndex(index_from_easing_id(m_recipe.value("easing").toString()));
-    m_col_primary = m_recipe.value("primary_color").toString("#0B0C0E");
-    m_col_secondary = m_recipe.value("secondary_color").toString("#17181C");
-    m_col_accent = m_recipe.value("accent_color").toString("#3CA0FF");
-    update_color_button(m_pri_btn, m_col_primary);
-    update_color_button(m_sec_btn, m_col_secondary);
-    update_color_button(m_acc_btn, m_col_accent);
-
-    m_hold_slider->setValue(m_recipe.value("hold_ms").toInt(350));
-    m_angle_slider->setValue(static_cast<int>(std::round(m_recipe.value("angle_deg").toDouble(24))));
-    m_layers_spin->setValue(m_recipe.value("layers").toInt(3));
-    m_softness_slider->setValue(static_cast<int>(std::round(m_recipe.value("softness").toDouble(0.08) * 100)));
-    m_cut_slider->setValue(static_cast<int>(std::round(m_recipe.value("cut_point").toDouble(0.50) * 100)));
-    m_iris_combo->setCurrentIndex(index_from_iris_sides(m_recipe.value("iris_sides").toInt(6)));
-
-    m_glitch_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_glitch").toDouble(0) * 100)));
-    m_vhs_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_vhs").toDouble(0) * 100)));
-    m_chroma_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_chromatic").toDouble(0.16) * 100)));
-    m_grunge_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_grunge").toDouble(0.14) * 100)));
-    m_glow_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_glow").toDouble(0.72) * 100)));
-    m_anamorphic_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_anamorphic").toDouble(0.30) * 100)));
-    m_halftone_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_halftone").toDouble(0.12) * 100)));
-    m_particles_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_particles").toDouble(0.28) * 100)));
-
-    m_logo_edit->setText(m_recipe.value("logo_path").toString());
-    m_tagline_edit->setText(m_recipe.value("tagline").toString());
-    m_brand_frame_combo->setCurrentIndex(index_from_frame_id(m_recipe.value("brand_frame").toString("none")));
-    m_logo_scale_slider->setValue(static_cast<int>(std::round(m_recipe.value("logo_scale").toDouble(0.44) * 100)));
-    m_logo_anim_combo->setCurrentIndex(index_from_logo_anim_id(m_recipe.value("logo_anim").toString("pop")));
-    m_logo_glow_slider->setValue(static_cast<int>(std::round(m_recipe.value("logo_glow").toDouble(0.60) * 100)));
-    m_logo_sheen_slider->setValue(static_cast<int>(std::round(m_recipe.value("logo_sheen").toDouble(0.65) * 100)));
-
-    m_sfx_combo->setCurrentIndex(index_from_sfx_id(m_recipe.value("sfx_kind").toString("air_whoosh")));
-    m_wav_edit->setText(m_recipe.value("sfx_custom_wav_path").toString());
-    m_sfx_vol_slider->setValue(static_cast<int>(std::round(m_recipe.value("sfx_volume_db").toDouble(-6))));
-    m_sfx_pitch_slider->setValue(static_cast<int>(std::round(m_recipe.value("sfx_pitch").toDouble(1.0) * 100)));
-    m_audio_fade_combo->setCurrentIndex(index_from_fade_id(m_recipe.value("audio_fade_mode").toString("crossfade")));
-    m_duration_spin->setValue(m_recipe.value("recommended_duration_ms").toInt(1400));
-
-    m_hold_val->setText(QString("%1 ms").arg(m_hold_slider->value()));
-    m_angle_val->setText(QString("%1°").arg(m_angle_slider->value()));
-    m_softness_val->setText(QString("%1%").arg(m_softness_slider->value()));
-    m_cut_val->setText(QString("%1%").arg(m_cut_slider->value()));
-    m_glitch_val->setText(QString("%1%").arg(m_glitch_slider->value()));
-    m_vhs_val->setText(QString("%1%").arg(m_vhs_slider->value()));
-    m_chroma_val->setText(QString("%1%").arg(m_chroma_slider->value()));
-    m_grunge_val->setText(QString("%1%").arg(m_grunge_slider->value()));
-    m_glow_val->setText(QString("%1%").arg(m_glow_slider->value()));
-    m_anamorphic_val->setText(QString("%1%").arg(m_anamorphic_slider->value()));
-    m_halftone_val->setText(QString("%1%").arg(m_halftone_slider->value()));
-    m_particles_val->setText(QString("%1%").arg(m_particles_slider->value()));
-    m_logo_scale_val->setText(QString("%1%").arg(m_logo_scale_slider->value()));
-    m_logo_glow_val->setText(QString("%1%").arg(m_logo_glow_slider->value()));
-    m_logo_sheen_val->setText(QString("%1%").arg(m_logo_sheen_slider->value()));
-    m_sfx_vol_val->setText(QString("%1 dB").arg(m_sfx_vol_slider->value()));
-    m_sfx_pitch_val->setText(QString("%1×").arg(m_sfx_pitch_slider->value() / 100.0, 0, 'f', 2));
-    m_updating_ui = false;
-}
-
-void StingerStudioDialog::on_recipe_edited(bool rebuild_brand)
-{
-    if (m_updating_ui)
+    if (playing && m_t >= 0.999f) {
+        restart();
         return;
-    m_hold_val->setText(QString("%1 ms").arg(m_hold_slider->value()));
-    m_angle_val->setText(QString("%1°").arg(m_angle_slider->value()));
-    m_softness_val->setText(QString("%1%").arg(m_softness_slider->value()));
-    m_cut_val->setText(QString("%1%").arg(m_cut_slider->value()));
-    m_glitch_val->setText(QString("%1%").arg(m_glitch_slider->value()));
-    m_vhs_val->setText(QString("%1%").arg(m_vhs_slider->value()));
-    m_chroma_val->setText(QString("%1%").arg(m_chroma_slider->value()));
-    m_grunge_val->setText(QString("%1%").arg(m_grunge_slider->value()));
-    m_glow_val->setText(QString("%1%").arg(m_glow_slider->value()));
-    m_anamorphic_val->setText(QString("%1%").arg(m_anamorphic_slider->value()));
-    m_halftone_val->setText(QString("%1%").arg(m_halftone_slider->value()));
-    m_particles_val->setText(QString("%1%").arg(m_particles_slider->value()));
-    m_logo_scale_val->setText(QString("%1%").arg(m_logo_scale_slider->value()));
-    m_logo_glow_val->setText(QString("%1%").arg(m_logo_glow_slider->value()));
-    m_logo_sheen_val->setText(QString("%1%").arg(m_logo_sheen_slider->value()));
-    m_sfx_vol_val->setText(QString("%1 dB").arg(m_sfx_vol_slider->value()));
-    m_sfx_pitch_val->setText(QString("%1×").arg(m_sfx_pitch_slider->value() / 100.0, 0, 'f', 2));
-
-    m_recipe = current_recipe_object();
-    if (rebuild_brand) {
-        m_brand_image = stinger_build_brand_image(m_logo_edit->text(), m_tagline_edit->text());
     }
-    render_preview_now();
+    m_playing = playing;
+    m_play_btn->setText(playing ? "Pause" : "Play");
+    m_clock.restart();
+    m_frame_stale = true;
+    if (!playing)
+        stop_sfx();
 }
 
-void StingerStudioDialog::render_preview_now()
+void StingerStudioDialog::restart()
 {
-    std::string json = current_recipe_json();
-    const uint8_t *bptr = nullptr;
-    uint32_t bw = 0;
-    uint32_t bh = 0;
-    if (!m_brand_image.isNull()) {
-        bptr = m_brand_image.constBits();
-        bw = static_cast<uint32_t>(m_brand_image.width());
-        bh = static_cast<uint32_t>(m_brand_image.height());
-    }
-
-    stinger_render_preview_rgba(json.c_str(), m_t, kPreviewW, kPreviewH, bptr, bw, bh,
-                                m_preview_rgba.data());
-    QImage img(m_preview_rgba.data(), kPreviewW, kPreviewH, kPreviewW * 4, QImage::Format_RGBA8888);
-
-    StingerFrameUniforms uf{};
-    stinger_compute_uniforms(json.c_str(), m_t, static_cast<uint32_t>(m_duration_spin->value()),
-                             &uf);
-    m_preview->set_frame(img.copy(), m_t, uf.cut_point, uf.hold_start, uf.hold_end);
-
-    const int ms = static_cast<int>(std::round(m_t * m_duration_spin->value()));
-    m_time_label->setText(
-        QString("%1% · %2 ms").arg(static_cast<int>(std::round(m_t * 100.0f))).arg(ms));
+    m_t = 0.0f;
+    m_playing = true;
+    m_play_btn->setText("Pause");
+    m_clock.restart();
+    if (m_sound->isChecked() && m_speed == 1.0)
+        play_sfx();
 }
 
-void StingerStudioDialog::update_color_button(QPushButton *btn, const QString &hex)
+void StingerStudioDialog::pause_at(float t)
 {
-    QColor c(hex);
-    if (!c.isValid())
-        c = QColor("#3CA0FF");
-    const int luma = (c.red() * 299 + c.green() * 587 + c.blue() * 114) / 1000;
-    const QString fg = luma > 140 ? "#06121F" : "#ECEDEF";
-    btn->setText(c.name().toUpper());
-    btn->setStyleSheet(QString("background: %1; color: %2; border: 1px solid rgba(255,255,255,0.22); "
-                               "border-radius: 7px; padding: 6px 12px; font-weight: 700; "
-                               "font-family: \"Cascadia Mono\", Consolas, monospace;")
-                           .arg(c.name(), fg));
+    if (m_playing)
+        set_playing(false);
+    m_t = std::clamp(t, 0.0f, 1.0f);
+    m_frame_stale = true;
 }
 
-void StingerStudioDialog::pick_color(QString &target, QPushButton *btn)
+void StingerStudioDialog::tick()
 {
-    QColor chosen = QColorDialog::getColor(QColor(target), this, "Choose Color");
-    if (!chosen.isValid())
+    if (!m_engine || !isVisible() || isMinimized())
         return;
-    target = chosen.name().toUpper();
-    update_color_button(btn, target);
-    on_recipe_edited(false);
+    const int duration = duration_of(m_recipe);
+    if (m_playing) {
+        const double elapsed = std::min<qint64>(m_clock.restart(), 100) * m_speed;
+        m_t += static_cast<float>(elapsed / duration);
+        // Rest on the new scene for a moment so each loop reads as a cut, not a spin.
+        const bool loop = m_loop->isChecked();
+        if (m_t > 1.0f + (loop ? 350.0f / duration : 0.0f)) {
+            if (loop) {
+                restart();
+            } else {
+                m_t = 1.0f;
+                m_playing = false;
+                m_play_btn->setText("Play");
+                m_frame_stale = true;
+            }
+        }
+    }
+    const float t = std::min(m_t, 1.0f);
+    m_timeline->set_position(t);
+    m_time_label->setText(QString("%1 / %2 ms").arg(static_cast<int>(std::lround(t * duration))).arg(duration));
+
+    if (!m_engine->ready()) {
+        m_preview->set_message("The effect file is missing. Reinstall Stinger Studio.");
+        return;
+    }
+    if (!stinger_shader_is_warm(style_index(m_recipe.value("style").toString()))) {
+        m_preview->set_message("Preparing effects. This only happens the first time.");
+        return;
+    }
+    m_preview->set_message(QString());
+    const QSize size = m_preview->frame_pixels();
+    if (m_playing)
+        m_preview->set_frame(m_engine->render_queued(m_json, t, duration, size.width(), size.height()));
+    else if (m_frame_stale)
+        m_preview->set_frame(m_engine->render(m_json, t, duration, size.width(), size.height()));
+    m_frame_stale = false;
 }
 
-void StingerStudioDialog::preview_sfx()
+float StingerStudioDialog::still_time(const QJsonObject &recipe) const
+{
+    StingerFrameUniforms u{};
+    stinger_compute_uniforms(serialize(recipe).c_str(), 0.0f, duration_of(recipe), &u);
+    return u.hold_start * kStyles[style_index(recipe.value("style").toString())].still;
+}
+
+// Draws at most one thumbnail per tick: the hovered one plays, the others get a still when stale.
+void StingerStudioDialog::tick_tiles()
+{
+    if (!m_tile_engine || !m_tile_engine->ready() || !isVisible() || isMinimized())
+        return;
+    constexpr uint32_t kW = 384, kH = 216;
+    auto recipe_of = [this](const Tile &tile) {
+        if (!tile.preset.isEmpty())
+            return keep_brand(tile.preset.value("recipe").toObject());
+        QJsonObject r = m_recipe;
+        r["style"] = tile.style;
+        return r;
+    };
+    if (m_hover >= 0 && stinger_shader_is_warm(style_index(m_tiles[m_hover].style))) {
+        const QJsonObject recipe = recipe_of(m_tiles[m_hover]);
+        const int duration = duration_of(recipe);
+        const float t = std::min(1.0f, static_cast<float>(m_hover_clock.elapsed() % (duration + 400)) / duration);
+        const QImage frame = m_tile_engine->render_queued(serialize(recipe), t, duration, kW, kH);
+        if (m_hover_primed) // the first queued frame may still belong to another tile
+            m_tiles[m_hover].widget->set_image(frame);
+        m_hover_primed = true;
+        return;
+    }
+    for (auto &tile : m_tiles) {
+        if (!tile.stale || tile.widget->visibleRegion().isEmpty() || !stinger_shader_is_warm(style_index(tile.style)))
+            continue;
+        const QJsonObject recipe = recipe_of(tile);
+        tile.widget->set_image(
+            m_tile_engine->render(serialize(recipe), still_time(recipe), duration_of(recipe), kW, kH));
+        tile.stale = false;
+        return;
+    }
+}
+
+void StingerStudioDialog::refresh_waveform()
+{
+    QString key;
+    for (const char *k : {"sfx_kind", "sfx_custom_wav_path", "sfx_volume_db", "sfx_pitch", "recommended_duration_ms",
+                          "hold_ms", "cut_point"})
+        key += m_recipe.value(k).toVariant().toString() + "|";
+    if (key == m_wave_key)
+        return;
+    m_wave_key = key;
+
+    constexpr int kRate = 16000, kBins = 140;
+    const int duration = duration_of(m_recipe);
+    size_t frames = 0;
+    float *pcm = stinger_synthesize_sfx_pcm(m_json.c_str(), duration, kRate, &frames);
+    QVector<float> peaks(kBins, 0.0f);
+    float top = 0.0f;
+    const double per_bin = static_cast<double>(duration) * kRate / 1000.0 / kBins;
+    for (size_t i = 0; pcm && i < frames; i++) {
+        const int bin = static_cast<int>(i / per_bin);
+        if (bin >= kBins)
+            break;
+        peaks[bin] = std::max({peaks[bin], std::abs(pcm[i * 2]), std::abs(pcm[i * 2 + 1])});
+        top = std::max(top, peaks[bin]);
+    }
+    if (pcm)
+        stinger_free_pcm(pcm, frames * 2);
+    if (top <= 0.0f) {
+        m_timeline->set_waveform({});
+        return;
+    }
+    // Volume shows as height, but never so small that the shape disappears.
+    const float loud = std::pow(10.0f, static_cast<float>(m_recipe.value("sfx_volume_db").toDouble()) / 40.0f);
+    for (float &v : peaks)
+        v = v / top * std::max(0.25f, loud);
+    m_timeline->set_waveform(peaks);
+}
+
+void StingerStudioDialog::play_sfx()
 {
     stop_sfx();
-    std::string json = current_recipe_json();
     size_t len = 0;
-    uint8_t *wav = stinger_synthesize_sfx_wav(json.c_str(),
-                                              static_cast<uint32_t>(m_duration_spin->value()), &len);
-    if (!wav || len == 0)
+    uint8_t *wav = stinger_synthesize_sfx_wav(m_json.c_str(), static_cast<uint32_t>(duration_of(m_recipe)), &len);
+    if (!wav)
         return;
-    m_sfx_wav_buf.assign(wav, wav + len);
+    m_wav.assign(wav, wav + len);
     stinger_free_bytes(wav, len);
 #ifdef _WIN32
-    PlaySoundW(reinterpret_cast<LPCWSTR>(m_sfx_wav_buf.data()), nullptr,
-               SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    if (!m_wav.empty())
+        PlaySoundW(reinterpret_cast<LPCWSTR>(m_wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 #endif
 }
 
 void StingerStudioDialog::stop_sfx()
 {
 #ifdef _WIN32
-    PlaySoundW(nullptr, nullptr, 0);
+    if (!m_wav.empty())
+        PlaySoundW(nullptr, nullptr, 0); // must stop before the buffer it reads from goes away
 #endif
+    m_wav.clear();
 }
 
-void StingerStudioDialog::apply_to_selected_transition()
+// ------------------------------------------------------------------ OBS
+
+void StingerStudioDialog::on_frontend_event(enum obs_frontend_event event, void *data)
 {
-    const int idx = m_transition_combo->currentIndex();
-    if (idx < 0 || idx >= m_transition_names.size()) {
-        QMessageBox::information(
-            this, "No Stinger Studio Transition",
-            "Add a transition first in OBS via Scene Transitions → '+' → Stinger Studio, "
-            "then click Refresh and Apply to OBS.");
-        return;
+    auto *self = static_cast<StingerStudioDialog *>(data);
+    switch (event) {
+    case OBS_FRONTEND_EVENT_EXIT: // let go of the GPU while it still exists
+        self->m_timer.stop();
+        self->m_tile_timer.stop();
+        self->m_dirty = false;
+        self->m_engine.reset();
+        self->m_tile_engine.reset();
+        break;
+    case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
+        if (self->m_engine)
+            self->m_engine->set_sources(nullptr, nullptr);
+        break;
+    case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+        self->refresh_scenes();
+        self->refresh_transitions();
+        break;
+    case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED:
+        self->refresh_scenes();
+        break;
+    case OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED:
+        self->refresh_transitions();
+        break;
+    default:
+        break;
     }
-    obs_source_t *src = find_transition_by_name(m_transition_names[idx]);
-    if (!src) {
-        QMessageBox::warning(this, "Transition Missing", "The selected transition could not be found.");
-        return;
-    }
-    stinger_apply_recipe_to_source(src, current_recipe_json());
-    if (m_sync_duration_cb->isChecked()) {
-        obs_source_t *current = obs_frontend_get_current_transition();
-        if (current == src) {
-            obs_frontend_set_transition_duration(m_duration_spin->value());
-        }
-        if (current)
-            obs_source_release(current);
-    }
-    obs_source_release(src);
-    m_status_badge->setText("Applied!");
 }
 
-void StingerStudioDialog::import_preset_json()
+void StingerStudioDialog::refresh_scenes()
 {
-    const QString path = QFileDialog::getOpenFileName(
-        this, "Import Stinger Preset", QString(), "Stinger Preset (*.json)");
+    QStringList names;
+    struct obs_frontend_source_list list{};
+    obs_frontend_get_scenes(&list);
+    for (size_t i = 0; i < list.sources.num; i++)
+        names << QString::fromUtf8(obs_source_get_name(list.sources.array[i]));
+    obs_frontend_source_list_free(&list);
+    for (auto *combo : {m_scene_a, m_scene_b}) {
+        const int kept = combo->currentIndex() > 0 ? static_cast<int>(names.indexOf(combo->currentText())) : -1;
+        combo->clear();
+        combo->addItem(combo == m_scene_a ? "Sample scene A" : "Sample scene B");
+        combo->addItems(names);
+        combo->setCurrentIndex(kept + 1);
+    }
+    apply_preview_scenes();
+}
+
+void StingerStudioDialog::apply_preview_scenes()
+{
+    if (!m_engine)
+        return;
+    auto source = [this](StudioCombo *combo) {
+        const bool live = isVisible() && combo->currentIndex() > 0;
+        return SourceRef(live ? obs_get_source_by_name(combo->currentText().toUtf8().constData()) : nullptr);
+    };
+    const SourceRef a = source(m_scene_a), b = source(m_scene_b);
+    m_engine->set_sources(a.ptr, b.ptr);
+    m_frame_stale = true;
+}
+
+void StingerStudioDialog::refresh_transitions(obs_source_t *focus_transition)
+{
+    const bool first = m_transition_index < 0;
+    const QString previous = m_transition_names.value(m_transition_index);
+    QString wanted = previous;
+    if (focus_transition) {
+        wanted = QString::fromUtf8(obs_source_get_name(focus_transition));
+    } else if (first) {
+        const SourceRef current(obs_frontend_get_current_transition());
+        if (current.ptr)
+            wanted = QString::fromUtf8(obs_source_get_name(current.ptr));
+    }
+    if (!first && wanted != previous && !resolve_unsaved())
+        wanted = previous;
+
+    m_transition_names.clear();
+    for_each_stinger([this](obs_source_t *, const QString &name) { m_transition_names << name; });
+    m_transition_combo->clear();
+    m_transition_combo->addItems(m_transition_names);
+    m_transition_combo->setEnabled(!m_transition_names.isEmpty());
+    if (m_transition_names.isEmpty()) {
+        m_transition_index = -1;
+        m_transition_combo->addItem("No Stinger Studio transition yet");
+        set_status("Add one in OBS under Scene Transitions to use this design.", "info");
+        return;
+    }
+    m_transition_index = std::max(0, static_cast<int>(m_transition_names.indexOf(wanted)));
+    m_transition_combo->setCurrentIndex(m_transition_index);
+    if (first && m_dirty)
+        set_dirty(true); // a design started before the transition existed is kept, ready to apply
+    else if (m_transition_names[m_transition_index] != previous)
+        load_selected_transition();
+}
+
+void StingerStudioDialog::load_selected_transition()
+{
+    const SourceRef src = find_stinger(m_transition_names.value(m_transition_index));
+    if (!src.ptr)
+        return;
+    m_undo.clear();
+    m_redo.clear();
+    m_last_key.clear();
+    replace_recipe(parse(stinger_get_source_recipe_json(src.ptr)), false);
+    mark_preset(QString());
+    m_dirty = false;
+    set_status("", "info");
+    restart();
+}
+
+bool StingerStudioDialog::apply_to_obs()
+{
+    const SourceRef src = find_stinger(m_transition_names.value(m_transition_index));
+    if (!src.ptr) {
+        QMessageBox::information(this, "No Stinger Studio transition",
+                                 "In OBS, open Scene Transitions, choose +, and add Stinger Studio. "
+                                 "Then come back here and choose Apply to OBS. Your design stays open.");
+        return false;
+    }
+    stinger_apply_recipe_to_source(src.ptr, m_json);
+    if (m_sync_duration->isChecked()) {
+        const SourceRef current(obs_frontend_get_current_transition());
+        if (current.ptr == src.ptr)
+            obs_frontend_set_transition_duration(duration_of(m_recipe));
+    }
+    m_dirty = false;
+    set_status("Applied", "good");
+    return true;
+}
+
+void StingerStudioDialog::set_dirty(bool dirty)
+{
+    m_dirty = dirty;
+    if (dirty && m_transition_index >= 0)
+        set_status("Not applied yet", "edit");
+}
+
+void StingerStudioDialog::set_status(const QString &text, const char *tone)
+{
+    m_status->setText(text);
+    m_status->setProperty("tone", tone);
+    m_status->style()->unpolish(m_status);
+    m_status->style()->polish(m_status);
+}
+
+// Asks about edits that have not been applied. False means stay where we are.
+bool StingerStudioDialog::resolve_unsaved()
+{
+    if (!m_dirty || m_transition_index < 0)
+        return true;
+    const auto choice = QMessageBox::question(
+        this, "Apply your changes?",
+        QString("Your changes to \"%1\" have not been applied to OBS.").arg(m_transition_names.value(m_transition_index)),
+        QMessageBox::Apply | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Apply);
+    if (choice == QMessageBox::Cancel)
+        return false;
+    if (choice == QMessageBox::Apply)
+        return apply_to_obs();
+    m_dirty = false;
+    return true;
+}
+
+void StingerStudioDialog::import_recipe()
+{
+    const QString path = QFileDialog::getOpenFileName(this, "Import a stinger", QString(), "Stinger preset (*.json)");
     if (path.isEmpty())
         return;
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) {
-        QMessageBox::warning(this, "Import Failed", "Could not read the selected file.");
+        QMessageBox::warning(this, "Import failed", "The file could not be read.");
         return;
     }
-    QJsonParseError err{};
-    QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-        QMessageBox::warning(this, "Import Failed", "Selected file is not valid JSON preset data.");
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    if (!o.contains("style") || !o.contains("accent_color")) {
+        QMessageBox::warning(this, "Import failed", "This file is not a Stinger Studio preset.");
         return;
     }
-    load_recipe_object(doc.object(), true);
+    replace_recipe(o, true);
+    mark_preset(QString());
+    restart();
 }
 
-void StingerStudioDialog::export_preset_json()
+void StingerStudioDialog::export_recipe()
 {
-    const QString path = QFileDialog::getSaveFileName(
-        this, "Export Stinger Preset", "my-stinger.json", "Stinger Preset (*.json)");
+    const QString path =
+        QFileDialog::getSaveFileName(this, "Export this stinger", "my-stinger.json", "Stinger preset (*.json)");
     if (path.isEmpty())
         return;
     QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        QMessageBox::warning(this, "Export Failed", "Could not write preset file.");
-        return;
-    }
-    std::string json = current_recipe_json();
-    f.write(json.data(), static_cast<qint64>(json.size()));
-    f.close();
+    const QByteArray data = QByteArray::fromStdString(m_json);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) || f.write(data) != data.size() || !f.flush())
+        QMessageBox::warning(this, "Export failed", "The file could not be written.");
 }
 
-void StingerStudioDialog::reset_to_default()
+// ------------------------------------------------------------------ window
+
+void StingerStudioDialog::show_page(int index) { m_tabs->setCurrentIndex(index); }
+
+void StingerStudioDialog::close_without_asking()
 {
-    std::string def = take_cstr(stinger_default_recipe_json());
-    QJsonObject obj = QJsonDocument::fromJson(QByteArray::fromStdString(def)).object();
-    load_recipe_object(obj, true);
+    m_dirty = false;
+    close();
+}
+
+void StingerStudioDialog::closeEvent(QCloseEvent *e)
+{
+    // QDialog's own handler calls reject(), which would come straight back here.
+    e->setAccepted(resolve_unsaved());
+}
+
+void StingerStudioDialog::reject() { close(); }
+
+void StingerStudioDialog::showEvent(QShowEvent *e)
+{
+    QDialog::showEvent(e);
+    m_clock.restart();
+    m_timer.start();
+    m_tile_timer.start();
+    apply_preview_scenes();
+}
+
+void StingerStudioDialog::hideEvent(QHideEvent *e)
+{
+    m_timer.stop();
+    m_tile_timer.stop();
+    stop_sfx();
+    if (m_engine)
+        m_engine->set_sources(nullptr, nullptr); // stop keeping those scenes active
+    QDialog::hideEvent(e);
+}
+
+void StingerStudioDialog::resizeEvent(QResizeEvent *e)
+{
+    QDialog::resizeEvent(e);
+    m_frame_stale = true;
+}
+
+void StingerStudioDialog::keyPressEvent(QKeyEvent *e)
+{
+    if (e->key() == Qt::Key_Space && !e->isAutoRepeat())
+        set_playing(!m_playing);
+    else if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter)
+        e->accept(); // Enter commits a field; it must not press a button
+    else
+        QDialog::keyPressEvent(e);
 }

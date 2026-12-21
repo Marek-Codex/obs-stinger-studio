@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(obs-stinger-studio VERSION 1.1.0 LANGUAGES C CXX)
+project(obs-stinger-studio VERSION 1.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,9 @@ set(CMAKE_AUTOMOC ON)
 
 add_library(obs-stinger-studio MODULE
     ui/StingerTransition.cpp
+    ui/StingerRenderer.cpp
+    ui/StingerPreview.cpp
+    ui/StudioWidgets.cpp
     ui/StingerStudioDialog.cpp
     ui/module_entry.cpp
 )
@@ -56,3 +59,20 @@ set_target_properties(obs-stinger-studio PROPERTIES
     OUTPUT_NAME "obs-stinger-studio"
     PREFIX ""
 )
+
+# Developer tool (not shipped): drives the real shader outside OBS. See tools/stinger_render.cpp.
+add_executable(stinger_render EXCLUDE_FROM_ALL
+    tools/stinger_render.cpp
+    ui/StingerTransition.cpp
+    ui/StingerRenderer.cpp
+    ui/StingerPreview.cpp
+    ui/StudioWidgets.cpp
+    ui/StingerStudioDialog.cpp
+)
+target_compile_definitions(stinger_render PRIVATE
+    STINGER_EFFECT_PATH="${CMAKE_SOURCE_DIR}/data/effects/stinger_studio.effect")
+get_target_property(STINGER_INCLUDES obs-stinger-studio INCLUDE_DIRECTORIES)
+get_target_property(STINGER_LIBS obs-stinger-studio LINK_LIBRARIES)
+target_include_directories(stinger_render PRIVATE ${STINGER_INCLUDES})
+target_link_libraries(stinger_render PRIVATE ${STINGER_LIBS})
+target_compile_options(stinger_render PRIVATE /W3 /permissive- /utf-8 /EHsc)
