@@ -1,8 +1,8 @@
 #include "StingerTransition.h"
+#include "StingerRenderer.h"
 #include "stinger_ffi.h"
 
 #include <graphics/graphics.h>
-#include <graphics/vec4.h>
 #include <obs-frontend-api.h>
 #include <util/platform.h>
 
@@ -26,26 +26,8 @@ constexpr float kPi = 3.14159265358979323846f;
 
 struct StingerContext {
     obs_source_t *source = nullptr;
-    gs_effect_t *effect = nullptr;
+    StingerRenderer renderer;
     gs_texture_t *brand_tex = nullptr;
-    gs_texture_t *empty_tex = nullptr;
-
-    // Packed uniform handles
-    gs_eparam_t *p_tex_a = nullptr;
-    gs_eparam_t *p_tex_b = nullptr;
-    gs_eparam_t *p_tex_brand = nullptr;
-    gs_eparam_t *p_timing_a = nullptr;
-    gs_eparam_t *p_timing_b = nullptr;
-    gs_eparam_t *p_shape_a = nullptr;
-    gs_eparam_t *p_shape_b = nullptr;
-    gs_eparam_t *p_fx_a = nullptr;
-    gs_eparam_t *p_fx_b = nullptr;
-    gs_eparam_t *p_brand_a = nullptr;
-    gs_eparam_t *p_brand_b = nullptr;
-    gs_eparam_t *p_brand_c = nullptr;
-    gs_eparam_t *p_col_primary = nullptr;
-    gs_eparam_t *p_col_secondary = nullptr;
-    gs_eparam_t *p_col_accent = nullptr;
 
     std::mutex data_mutex;
     std::string recipe_json;
@@ -108,52 +90,11 @@ static float mix_b_cb(void *data, float t)
     return std::sin(t * kPi * 0.5f);
 }
 
-static void cache_effect_params(StingerContext *ctx)
-{
-    if (!ctx->effect)
-        return;
-    gs_effect_t *e = ctx->effect;
-    ctx->p_tex_a = gs_effect_get_param_by_name(e, "tex_a");
-    ctx->p_tex_b = gs_effect_get_param_by_name(e, "tex_b");
-    ctx->p_tex_brand = gs_effect_get_param_by_name(e, "tex_brand");
-    ctx->p_timing_a = gs_effect_get_param_by_name(e, "timing_a");
-    ctx->p_timing_b = gs_effect_get_param_by_name(e, "timing_b");
-    ctx->p_shape_a = gs_effect_get_param_by_name(e, "shape_a");
-    ctx->p_shape_b = gs_effect_get_param_by_name(e, "shape_b");
-    ctx->p_fx_a = gs_effect_get_param_by_name(e, "fx_a");
-    ctx->p_fx_b = gs_effect_get_param_by_name(e, "fx_b");
-    ctx->p_brand_a = gs_effect_get_param_by_name(e, "brand_a");
-    ctx->p_brand_b = gs_effect_get_param_by_name(e, "brand_b");
-    ctx->p_brand_c = gs_effect_get_param_by_name(e, "brand_c");
-    ctx->p_col_primary = gs_effect_get_param_by_name(e, "col_primary");
-    ctx->p_col_secondary = gs_effect_get_param_by_name(e, "col_secondary");
-    ctx->p_col_accent = gs_effect_get_param_by_name(e, "col_accent");
-}
-
 static void init_graphics(StingerContext *ctx)
 {
+    const std::string effect_path = stinger_effect_path();
     obs_enter_graphics();
-    if (!ctx->empty_tex) {
-        uint8_t zero[4] = {0, 0, 0, 0};
-        const uint8_t *data = zero;
-        ctx->empty_tex = gs_texture_create(1, 1, GS_RGBA, 1, &data, 0);
-    }
-    char *effect_path = obs_module_file("effects/stinger_studio.effect");
-    if (effect_path) {
-        char *err = nullptr;
-        ctx->effect = gs_effect_create_from_file(effect_path, &err);
-        if (!ctx->effect) {
-            blog(LOG_ERROR, "[obs-stinger-studio] Failed to load shader '%s': %s", effect_path,
-                 err ? err : "unknown error");
-        } else {
-            blog(LOG_INFO, "[obs-stinger-studio] Compiled stinger_studio.effect successfully");
-        }
-        bfree(err);
-        bfree(effect_path);
-    } else {
-        blog(LOG_ERROR, "[obs-stinger-studio] Shader file effects/stinger_studio.effect not found");
-    }
-    cache_effect_params(ctx);
+    ctx->renderer.load(effect_path.empty() ? nullptr : effect_path.c_str());
     obs_leave_graphics();
 }
 
@@ -212,6 +153,13 @@ static void stinger_update(void *data, obs_data_t *settings)
     ctx->cut_point.store(std::clamp(cp, 0.25f, 0.75f), std::memory_order_relaxed);
     ctx->duration_ms.store(dur_ms, std::memory_order_relaxed);
 
+    StingerFrameUniforms uf{};
+    if (stinger_compute_uniforms(validated.c_str(), 0.0f, dur_ms, &uf)) {
+        obs_enter_graphics();
+        ctx->renderer.prepare(uf.style_id);
+        obs_leave_graphics();
+    }
+
     QImage brand = stinger_build_brand_image(logo_path, tagline);
     {
         std::lock_guard<std::mutex> lk(ctx->data_mutex);
@@ -255,10 +203,7 @@ static void stinger_destroy(void *data)
     obs_enter_graphics();
     if (ctx->brand_tex)
         gs_texture_destroy(ctx->brand_tex);
-    if (ctx->empty_tex)
-        gs_texture_destroy(ctx->empty_tex);
-    if (ctx->effect)
-        gs_effect_destroy(ctx->effect);
+    ctx->renderer.release();
     obs_leave_graphics();
     delete ctx;
 }
@@ -274,74 +219,42 @@ static void stinger_get_defaults(obs_data_t *settings)
     obs_data_set_default_string(settings, "recipe_json", def.c_str());
 }
 
+// If the stinger cannot be drawn, viewers get a clean cut at the cut point, never a black screen.
+static void draw_plain_cut(gs_texture_t *a, gs_texture_t *b, float t, float cut, uint32_t cx, uint32_t cy)
+{
+    gs_texture_t *scene = t < cut ? a : b;
+    if (!scene)
+        return;
+    gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+    gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), scene);
+    while (gs_effect_loop(effect, "Draw"))
+        gs_draw_sprite(scene, 0, cx, cy);
+}
+
 static void stinger_callback(void *data, gs_texture_t *a, gs_texture_t *b, float t, uint32_t cx,
                              uint32_t cy)
 {
     auto *ctx = static_cast<StingerContext *>(data);
-    if (!ctx->effect)
-        return;
-
     sync_brand_texture_on_gfx(ctx);
 
-    std::string json_copy;
+    std::string recipe;
     {
         std::lock_guard<std::mutex> lk(ctx->data_mutex);
-        json_copy = ctx->recipe_json;
+        recipe = ctx->recipe_json;
     }
 
-    const uint32_t active_dur = ctx->duration_ms.load(std::memory_order_relaxed);
-    StingerFrameUniforms uf{};
-    if (!stinger_compute_uniforms(json_copy.c_str(), t, active_dur, &uf))
-        return;
-
-    const bool previous = gs_set_linear_srgb(false);
-    gs_texture_t *brand = (ctx->brand_valid && ctx->brand_tex) ? ctx->brand_tex : ctx->empty_tex;
-
-    gs_effect_set_texture(ctx->p_tex_a, a);
-    gs_effect_set_texture(ctx->p_tex_b, b);
-    gs_effect_set_texture(ctx->p_tex_brand, brand);
-
-    struct vec4 ta{uf.t_raw, uf.phase_in, uf.phase_out, uf.cut_point};
-    struct vec4 tb{uf.hold_start, uf.hold_end, uf.hold_progress, uf.cut_flash};
-    struct vec4 sa{static_cast<float>(uf.style_id), uf.angle_rad, static_cast<float>(uf.layers),
-                   uf.softness};
-    struct vec4 sb{static_cast<float>(uf.iris_sides), uf.fx_env, static_cast<float>(cx),
-                   static_cast<float>(cy)};
-    struct vec4 fa{uf.fx_glitch, uf.fx_vhs, uf.fx_chromatic, uf.fx_grunge};
-    struct vec4 fb{uf.fx_glow, uf.fx_anamorphic, uf.fx_halftone, uf.fx_particles};
-    struct vec4 ba{ctx->brand_valid ? 1.0f : 0.0f, uf.brand_opacity, uf.brand_scale,
-                   uf.brand_rotation_rad};
-    struct vec4 bb{uf.brand_offset_x, uf.brand_offset_y, ctx->brand_aspect, uf.brand_glow};
-    struct vec4 bc{uf.brand_sheen, static_cast<float>(uf.brand_frame_id), 0.0f, 0.0f};
-    struct vec4 cp_pri{uf.primary_rgba[0], uf.primary_rgba[1], uf.primary_rgba[2],
-                       uf.primary_rgba[3]};
-    struct vec4 cp_sec{uf.secondary_rgba[0], uf.secondary_rgba[1], uf.secondary_rgba[2],
-                       uf.secondary_rgba[3]};
-    struct vec4 cp_acc{uf.accent_rgba[0], uf.accent_rgba[1], uf.accent_rgba[2],
-                       uf.accent_rgba[3]};
-
-    gs_effect_set_vec4(ctx->p_timing_a, &ta);
-    gs_effect_set_vec4(ctx->p_timing_b, &tb);
-    gs_effect_set_vec4(ctx->p_shape_a, &sa);
-    gs_effect_set_vec4(ctx->p_shape_b, &sb);
-    gs_effect_set_vec4(ctx->p_fx_a, &fa);
-    gs_effect_set_vec4(ctx->p_fx_b, &fb);
-    gs_effect_set_vec4(ctx->p_brand_a, &ba);
-    gs_effect_set_vec4(ctx->p_brand_b, &bb);
-    gs_effect_set_vec4(ctx->p_brand_c, &bc);
-    gs_effect_set_vec4(ctx->p_col_primary, &cp_pri);
-    gs_effect_set_vec4(ctx->p_col_secondary, &cp_sec);
-    gs_effect_set_vec4(ctx->p_col_accent, &cp_acc);
-
-    gs_blend_state_push();
-    gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-
-    while (gs_effect_loop(ctx->effect, "Draw")) {
-        gs_draw_sprite(nullptr, 0, cx, cy);
-    }
-
-    gs_blend_state_pop();
-    gs_set_linear_srgb(previous);
+    StingerFrameInput in;
+    in.recipe_json = recipe.c_str();
+    in.t = t;
+    in.duration_ms = ctx->duration_ms.load(std::memory_order_relaxed);
+    in.scene_a = a;
+    in.scene_b = b;
+    in.brand = ctx->brand_valid ? ctx->brand_tex : nullptr;
+    in.brand_aspect = ctx->brand_aspect;
+    in.cx = cx;
+    in.cy = cy;
+    if (!ctx->renderer.render(in))
+        draw_plain_cut(a, b, t, ctx->cut_point.load(std::memory_order_relaxed), cx, cy);
 }
 
 static void stinger_video_render(void *data, gs_effect_t *)
@@ -432,7 +345,7 @@ static obs_properties_t *stinger_get_properties(void *data)
                                on_open_editor_clicked, data);
     obs_properties_add_text(props, "info_label",
                             "Create custom 3-phase stingers (up to 3000 ms with 0–1000 ms logo hold), "
-                            "14 GPU styles, 8 stackable FX, brand frames, metallic sheen, and synthesized SFX.",
+                            "14 styles, 10 stackable effects, animated logos and synthesized sound.",
                             OBS_TEXT_INFO);
     return props;
 }
@@ -441,57 +354,54 @@ static obs_properties_t *stinger_get_properties(void *data)
 
 QImage stinger_build_brand_image(const QString &logo_path, const QString &tagline)
 {
+    // Large enough to stay sharp on a 4K canvas at typical emblem sizes.
+    constexpr int kLogoW = 1100, kLogoH = 860, kMaxW = 1800, kPad = 40, kGap = 40;
+
     QImage logo;
     if (!logo_path.trimmed().isEmpty()) {
-        QImage loaded(logo_path.trimmed());
-        if (!loaded.isNull()) {
-            logo = loaded.convertToFormat(QImage::Format_RGBA8888);
-            if (logo.width() > 420 || logo.height() > 360) {
-                logo = logo.scaled(420, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            }
+        logo.load(logo_path.trimmed());
+        if (!logo.isNull()) {
+            // Small artwork is scaled up too, so the tagline keeps the same proportion to it.
+            logo = logo.convertToFormat(QImage::Format_ARGB32_Premultiplied)
+                       .scaled(kLogoW, kLogoH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         }
     }
-
     const QString tag = tagline.trimmed();
     if (logo.isNull() && tag.isEmpty())
         return QImage();
 
-    QFont font("Segoe UI Variable Display", 34, QFont::Bold);
-    font.setLetterSpacing(QFont::PercentageSpacing, 108.0);
-    QFontMetrics fm(font);
-
-    const int pad = 28;
-    const int gap = (!logo.isNull() && !tag.isEmpty()) ? 16 : 0;
-    const int text_w = tag.isEmpty() ? 0 : fm.horizontalAdvance(tag) + 12;
-    const int text_h = tag.isEmpty() ? 0 : fm.height() + 8;
-
-    const int canvas_w = std::clamp(std::max(logo.width(), text_w) + pad * 2, 64, 720);
-    const int canvas_h = std::clamp(logo.height() + gap + text_h + pad * 2, 64, 512);
-
-    QImage out(canvas_w, canvas_h, QImage::Format_RGBA8888);
-    out.fill(Qt::transparent);
-
-    QPainter p(&out);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    p.setRenderHint(QPainter::TextAntialiasing, true);
-
-    int y = (canvas_h - (logo.height() + gap + text_h)) / 2;
-    if (!logo.isNull()) {
-        int lx = (canvas_w - logo.width()) / 2;
-        p.drawImage(lx, y, logo);
-        y += logo.height() + gap;
+    QFont font("Segoe UI Variable Display");
+    font.setPixelSize(logo.isNull() ? 220 : 128);
+    font.setWeight(QFont::Black);
+    font.setLetterSpacing(QFont::PercentageSpacing, 104.0);
+    int text_w = tag.isEmpty() ? 0 : QFontMetrics(font).horizontalAdvance(tag) + 16;
+    if (text_w > kMaxW - kPad * 2) {
+        font.setPixelSize(std::max(24, font.pixelSize() * (kMaxW - kPad * 2) / text_w));
+        text_w = QFontMetrics(font).horizontalAdvance(tag) + 16;
     }
+    const int text_h = tag.isEmpty() ? 0 : QFontMetrics(font).height();
+    const int gap = (!logo.isNull() && !tag.isEmpty()) ? kGap : 0;
+
+    QImage out(std::max(logo.width(), text_w) + kPad * 2, logo.height() + gap + text_h + kPad * 2,
+               QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+    if (!logo.isNull())
+        p.drawImage((out.width() - logo.width()) / 2, kPad, logo);
     if (!tag.isEmpty()) {
-        QRect text_rect(0, y, canvas_w, text_h);
+        const QRect r(0, kPad + logo.height() + gap, out.width(), text_h);
+        QLinearGradient face(0, r.top() + text_h * 0.2, 0, r.bottom() - text_h * 0.15);
+        face.setColorAt(0.0, QColor("#FFFFFF"));
+        face.setColorAt(0.52, QColor("#E3E7EE"));
+        face.setColorAt(0.54, QColor("#BFC6D2"));
+        face.setColorAt(1.0, QColor("#F1F3F7"));
         p.setFont(font);
-        p.setPen(QColor(0, 0, 0, 185));
-        p.drawText(text_rect.translated(0, 3), Qt::AlignCenter, tag);
-        p.setPen(QColor(0xEC, 0xED, 0xEF, 255));
-        p.drawText(text_rect, Qt::AlignCenter, tag);
+        p.setPen(QPen(QBrush(face), 1));
+        p.drawText(r, Qt::AlignCenter, tag);
     }
     p.end();
-    return out;
+    return out.convertToFormat(QImage::Format_RGBA8888);
 }
 
 std::string stinger_get_source_recipe_json(obs_source_t *transition)

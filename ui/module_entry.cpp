@@ -1,5 +1,6 @@
 #include "StingerStudioDialog.h"
 #include "StingerTransition.h"
+#include "StingerRenderer.h"
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
@@ -27,11 +28,20 @@ EXPORT const char *obs_module_author(void)
     return "Marek (Plexus Forge)";
 }
 
+std::string stinger_effect_path()
+{
+    char *path = obs_module_file("effects/stinger_studio.effect");
+    const std::string out = path ? path : "";
+    bfree(path);
+    return out;
+}
+
 void stinger_open_studio_editor(obs_source_t *focus_transition)
 {
+    stinger_shader_warmup_start(stinger_effect_path().c_str());
     auto *parent = static_cast<QMainWindow *>(obs_frontend_get_main_window());
     if (!g_studio_dialog) {
-        g_studio_dialog = new StingerStudioDialog(parent);
+        g_studio_dialog = new StingerStudioDialog(stinger_effect_path(), parent);
         g_studio_dialog->setAttribute(Qt::WA_DeleteOnClose, true);
     }
     g_studio_dialog->refresh_transitions(focus_transition);
@@ -48,15 +58,17 @@ static void on_tools_menu_clicked(void *)
 bool obs_module_load(void)
 {
     stinger_register_transition();
+    stinger_shader_warmup_start(stinger_effect_path().c_str());
     obs_frontend_add_tools_menu_item("Stinger Studio", on_tools_menu_clicked, nullptr);
-    blog(LOG_INFO, "[obs-stinger-studio] Loaded Stinger Studio v1.1.0 (Tools -> Stinger Studio; Scene Transitions -> + -> Stinger Studio)");
+    blog(LOG_INFO, "[obs-stinger-studio] Loaded Stinger Studio v1.2.0 (Tools -> Stinger Studio; Scene Transitions -> + -> Stinger Studio)");
     return true;
 }
 
 void obs_module_unload(void)
 {
+    stinger_shader_warmup_stop();
     if (g_studio_dialog) {
-        g_studio_dialog->close();
+        g_studio_dialog->close_without_asking();
         g_studio_dialog = nullptr;
     }
 }
