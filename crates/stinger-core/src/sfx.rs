@@ -1,7 +1,7 @@
 //! Deterministic pure-Rust stereo procedural SFX synthesizer, WAV loader & PCM16 encoder.
 
 use crate::easing::compute_hold_window;
-use crate::recipe::{SfxKind, StingerRecipe};
+use crate::recipe::{SfxKind, StingerRecipe, TransitionStyle};
 use std::f32::consts::PI;
 
 #[inline]
@@ -200,9 +200,14 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
                 (l, r_s)
             }
             SfxKind::GlassShatter => {
-                // Crystalline multi-tap resonant chimes + sub thump right at hold_start.
-                let hit = hs.min(cp);
-                let d_hit = t - hit;
+                // Crystalline multi-tap resonant chimes + sub thump. With the shatter style it
+                // follows the picture: the first crack, then the cover bursting after the hold.
+                // Any other style gets one hit as the cover lands.
+                let follows_glass = r.style == TransitionStyle::ShatterGlass;
+                let hit = if follows_glass { hs * 0.10 } else { hs.min(cp) };
+                let second = follows_glass && t >= he;
+                let d_hit = if second { t - he } else { t - hit };
+                let level = if second { 0.7 } else { 1.0 };
                 let burst = if d_hit >= 0.0 {
                     (-d_hit / 0.16).exp()
                 } else {
@@ -221,7 +226,7 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
                 };
                 let l = shimmer * 0.85 + phase3.sin() * burst * 0.68;
                 let r_s = (shimmer * 0.72 + nr * burst * 0.35) + phase3.sin() * burst * 0.68;
-                (l, r_s)
+                (l * level, r_s * level)
             }
             SfxKind::None | SfxKind::CustomWav => (0.0, 0.0),
         };

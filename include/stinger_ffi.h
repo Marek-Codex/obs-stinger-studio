@@ -8,14 +8,14 @@
 extern "C" {
 #endif
 
+// Must match stinger-core::easing::FrameUniforms field for field.
 typedef struct StingerFrameUniforms {
     float t_raw;
-    float phase_in;
-    float phase_out;
+    float duration_s;
     float hold_start;
     float hold_end;
-    float hold_progress;
     float cut_point;
+    uint32_t easing_id;
     uint32_t style_id;
     float angle_rad;
     uint32_t layers;
@@ -32,13 +32,15 @@ typedef struct StingerFrameUniforms {
     float fx_anamorphic;
     float fx_halftone;
     float fx_particles;
+    float fx_motion_blur;
+    float fx_camera;
     float fx_env;
-    float cut_flash;
     float brand_opacity;
     float brand_scale;
     float brand_offset_x;
     float brand_offset_y;
     float brand_rotation_rad;
+    float brand_glitch;
     float brand_glow;
     float brand_sheen;
     uint32_t brand_frame_id;
@@ -60,10 +62,6 @@ float *stinger_synthesize_sfx_pcm(const char *recipe_json, uint32_t duration_ms,
                                   uint32_t sample_rate, size_t *out_frames);
 uint8_t *stinger_synthesize_sfx_wav(const char *recipe_json, uint32_t duration_ms,
                                     size_t *out_len);
-
-void stinger_render_preview_rgba(const char *recipe_json, float t, uint32_t width, uint32_t height,
-                                 const uint8_t *brand_rgba, uint32_t brand_w, uint32_t brand_h,
-                                 uint8_t *out_rgba);
 
 #ifdef __cplusplus
 }

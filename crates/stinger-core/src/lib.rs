@@ -1,17 +1,14 @@
-//! Pure-Rust core for OBS Stinger Studio: recipes, presets, 3-phase timing, SFX synth & preview.
+//! Pure-Rust core for OBS Stinger Studio: recipes, presets, 3-phase timing & SFX synth.
 
 pub mod easing;
 pub mod presets;
-pub mod preview;
 pub mod recipe;
 pub mod sfx;
 
 pub use easing::{
-    audio_mix_gains, compute_hold_window, evaluate_easing, logo_transform, peak_envelope,
-    FrameUniforms,
+    audio_mix_gains, compute_hold_window, evaluate_easing, logo_transform, FrameUniforms,
 };
 pub use presets::{builtin_presets, preset_by_id, PresetInfo};
-pub use preview::render_preview_rgba;
 pub use recipe::{
     hex_to_rgba, normalize_hex_color, AudioFadeMode, BrandFrame, EasingCurve, LogoAnim, SfxKind,
     StingerRecipe, TransitionStyle,
@@ -21,6 +18,22 @@ pub use sfx::{decode_wav_to_stereo_f32, encode_wav_pcm16, synthesize_sfx_pcm};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_sound_follows_the_shatter_picture() {
+        let peak_at = |style| {
+            let r = StingerRecipe {
+                style,
+                sfx_kind: SfxKind::GlassShatter,
+                ..Default::default()
+            };
+            let pcm = synthesize_sfx_pcm(&r, 1000, 48_000);
+            let loudest = (0..pcm.len()).max_by(|a, b| pcm[*a].abs().total_cmp(&pcm[*b].abs()));
+            loudest.unwrap() as f32 / pcm.len() as f32
+        };
+        assert!(peak_at(TransitionStyle::ShatterGlass) < 0.12);
+        assert!(peak_at(TransitionStyle::RibbonSlash) > 0.25);
+    }
 
     #[test]
     fn recipe_json_round_trip_preserves_fields() {
@@ -61,6 +74,7 @@ mod tests {
         let parsed = StingerRecipe::from_json_lossy(v1);
         assert_eq!(parsed.style, TransitionStyle::CyberTear);
         assert_eq!(parsed.hold_ms, 350);
+        assert!((parsed.fx_motion_blur - 0.60).abs() < 1e-5);
         assert_eq!(parsed.recommended_duration_ms, 900);
     }
 
@@ -159,6 +173,9 @@ mod tests {
 
     #[test]
     fn easing_curves_hit_endpoints_and_stay_bounded() {
+        let peak = |c| (0..100).fold(0.0_f32, |m, i| m.max(evaluate_easing(c, i as f32 / 100.0)));
+        assert!(peak(EasingCurve::BackOvershoot) > 1.05);
+        assert!(peak(EasingCurve::Elastic) > 1.05);
         for c in [
             EasingCurve::SnappyExpo,
             EasingCurve::BackOvershoot,
@@ -170,7 +187,7 @@ mod tests {
             assert_eq!(evaluate_easing(c, 1.0), 1.0);
             for i in 0..=20 {
                 let y = evaluate_easing(c, i as f32 / 20.0);
-                assert!(y.is_finite() && (0.0..=1.0).contains(&y));
+                assert!((-0.15..=1.25).contains(&y), "{c:?} left bounds: {y}");
             }
         }
     }
@@ -186,12 +203,16 @@ mod tests {
             LogoAnim::FadePulse,
             LogoAnim::ZoomImpact,
         ] {
-            let start = logo_transform(0.0, 0.375, 0.625, 0.5, anim);
-            let mid = logo_transform(0.5, 0.375, 0.625, 0.5, anim);
-            let end = logo_transform(1.0, 0.375, 0.625, 0.5, anim);
+            let start = logo_transform(0.0, 0.375, 0.625, 1.4, anim);
+            let mid = logo_transform(0.5, 0.375, 0.625, 1.4, anim);
+            let end = logo_transform(1.0, 0.375, 0.625, 1.4, anim);
             assert!(start.opacity < 0.05);
             assert!(mid.opacity > 0.99, "anim {anim:?} hidden at cut point");
             assert!(end.opacity < 0.05);
+            assert!(
+                (mid.scale - 1.0).abs() < 0.2,
+                "anim {anim:?} unsettled: {mid:?}"
+            );
         }
     }
 
@@ -213,59 +234,6 @@ mod tests {
             });
             assert!(peak > 0.05, "SFX {kind:?} was too quiet: {peak}");
         }
-    }
-
-    #[test]
-    fn preview_renderer_works_for_all_fourteen_styles() {
-        let w = 80u32;
-        let h = 45u32;
-        let mut buf_start = vec![0u8; (w * h * 4) as usize];
-        let mut buf_mid = vec![0u8; (w * h * 4) as usize];
-        let mut buf_end = vec![0u8; (w * h * 4) as usize];
-
-        for style in TransitionStyle::ALL {
-            let r = StingerRecipe {
-                style,
-                fx_glitch: 0.25,
-                fx_vhs: 0.20,
-                fx_chromatic: 0.22,
-                fx_grunge: 0.25,
-                fx_glow: 0.72,
-                fx_anamorphic: 0.40,
-                fx_halftone: 0.20,
-                fx_particles: 0.35,
-                brand_frame: BrandFrame::TechBrackets,
-                ..Default::default()
-            };
-            render_preview_rgba(&r, 0.0, w, h, None, 0, 0, &mut buf_start);
-            render_preview_rgba(&r, 0.5, w, h, None, 0, 0, &mut buf_mid);
-            render_preview_rgba(&r, 1.0, w, h, None, 0, 0, &mut buf_end);
-
-            assert_ne!(buf_start, buf_end, "style {style:?} failed scene swap");
-            assert_ne!(buf_start, buf_mid, "style {style:?} static at midpoint");
-            assert!(buf_mid.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
-        }
-    }
-
-    #[test]
-    fn preview_renderer_composites_brand_overlay_and_sheen() {
-        let w = 64u32;
-        let h = 36u32;
-        let r = StingerRecipe {
-            style: TransitionStyle::GrungeMatte,
-            logo_scale: 0.50,
-            logo_anim: LogoAnim::Pop,
-            logo_sheen: 0.85,
-            hold_ms: 500,
-            recommended_duration_ms: 2000,
-            ..Default::default()
-        };
-        let brand = vec![200u8; 8 * 8 * 4];
-        let mut without = vec![0u8; (w * h * 4) as usize];
-        let mut with = vec![0u8; (w * h * 4) as usize];
-        render_preview_rgba(&r, 0.5, w, h, None, 0, 0, &mut without);
-        render_preview_rgba(&r, 0.5, w, h, Some(&brand), 8, 8, &mut with);
-        assert_ne!(without, with);
     }
 
     #[test]

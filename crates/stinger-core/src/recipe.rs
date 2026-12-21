@@ -178,6 +178,8 @@ pub struct StingerRecipe {
     pub fx_anamorphic: f32,
     pub fx_halftone: f32,
     pub fx_particles: f32,
+    pub fx_motion_blur: f32,
+    pub fx_camera: f32,
     pub logo_path: String,
     pub logo_scale: f32,
     pub logo_anim: LogoAnim,
@@ -196,7 +198,7 @@ pub struct StingerRecipe {
 impl Default for StingerRecipe {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             style: TransitionStyle::RibbonSlash,
             easing: EasingCurve::SnappyExpo,
             primary_color: "#0B0C0E".to_string(),
@@ -216,6 +218,8 @@ impl Default for StingerRecipe {
             fx_anamorphic: 0.30,
             fx_halftone: 0.12,
             fx_particles: 0.28,
+            fx_motion_blur: 0.60,
+            fx_camera: 0.50,
             logo_path: String::new(),
             logo_scale: 0.44,
             logo_anim: LogoAnim::Pop,
@@ -275,7 +279,7 @@ fn sanitize_iris_sides(sides: u32) -> u32 {
 impl StingerRecipe {
     pub fn sanitized(&self) -> Self {
         let mut r = self.clone();
-        r.schema_version = 2;
+        r.schema_version = 3;
         r.primary_color = normalize_hex_color(&r.primary_color, "#0B0C0E");
         r.secondary_color = normalize_hex_color(&r.secondary_color, "#17181C");
         r.accent_color = normalize_hex_color(&r.accent_color, "#3CA0FF");
@@ -301,6 +305,8 @@ impl StingerRecipe {
         r.fx_anamorphic = clamp_unit(r.fx_anamorphic);
         r.fx_halftone = clamp_unit(r.fx_halftone);
         r.fx_particles = clamp_unit(r.fx_particles);
+        r.fx_motion_blur = clamp_unit(r.fx_motion_blur);
+        r.fx_camera = clamp_unit(r.fx_camera);
         r.logo_scale = if r.logo_scale.is_finite() {
             r.logo_scale.clamp(0.15, 0.90)
         } else {

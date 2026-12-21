@@ -3,6 +3,10 @@
 use crate::recipe::{hex_to_rgba, AudioFadeMode, EasingCurve, LogoAnim, StingerRecipe};
 use std::f32::consts::PI;
 
+/// Easing for a panel travelling into place: quick departure, controlled landing.
+///
+/// `BackOvershoot` and `Elastic` deliberately exceed `1.0` before settling. Mirrored by `ease()`
+/// in `data/effects/stinger_studio.effect`, which applies it per layer / tile / shard.
 pub fn evaluate_easing(curve: EasingCurve, raw_t: f32) -> f32 {
     let t = raw_t.clamp(0.0, 1.0);
     if t == 0.0 || t == 1.0 {
@@ -14,36 +18,15 @@ pub fn evaluate_easing(curve: EasingCurve, raw_t: f32) -> f32 {
             if t < 0.5 {
                 4.0 * t * t * t
             } else {
-                1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+                1.0 - 4.0 * (1.0 - t).powi(3)
             }
         }
-        EasingCurve::SnappyExpo => {
-            if t < 0.5 {
-                (2.0_f32).powf(20.0 * t - 10.0) * 0.5
-            } else {
-                (2.0 - (2.0_f32).powf(-20.0 * t + 10.0)) * 0.5
-            }
-        }
+        EasingCurve::SnappyExpo => 1.0 - (1.0 - t.powf(2.1)).powi(3),
         EasingCurve::BackOvershoot => {
-            let c1 = 1.70158_f32;
-            let c2 = c1 * 1.525;
-            if t < 0.5 {
-                ((2.0 * t).powi(2) * ((c2 + 1.0) * 2.0 * t - c2)) * 0.5
-            } else {
-                ((2.0 * t - 2.0).powi(2) * ((c2 + 1.0) * (2.0 * t - 2.0) + c2) + 2.0) * 0.5
-            }
-            .clamp(0.0, 1.0)
+            let u = t.powf(1.35) - 1.0;
+            1.0 + 2.70158 * u * u * u + 1.70158 * u * u
         }
-        EasingCurve::Elastic => {
-            let c4 = (2.0 * PI) / 3.0;
-            if t < 0.5 {
-                (-((2.0_f32).powf(20.0 * t - 10.0) * ((20.0 * t - 11.125) * c4).sin()) * 0.5)
-                    .clamp(0.0, 1.0)
-            } else {
-                (((2.0_f32).powf(-20.0 * t + 10.0) * ((20.0 * t - 11.125) * c4).sin()) * 0.5 + 1.0)
-                    .clamp(0.0, 1.0)
-            }
-        }
+        EasingCurve::Elastic => 1.0 - (-6.5 * t).exp() * (t * 14.137).cos() * (1.0 - t),
     }
 }
 
@@ -67,29 +50,6 @@ pub fn compute_hold_window(cut_point: f32, hold_ms: u32, duration_ms: u32) -> (f
     (hs, he)
 }
 
-/// Smooth envelope peaking at `1.0` at `cut_point` and dropping to `0.0` at endpoints.
-pub fn peak_envelope(t: f32, cut_point: f32) -> f32 {
-    let cp = cut_point.clamp(0.25, 0.75);
-    let tc = t.clamp(0.0, 1.0);
-    if tc <= cp {
-        smoothstep(0.0, cp, tc)
-    } else {
-        1.0 - smoothstep(cp, 1.0, tc)
-    }
-}
-
-/// Tight flash spike centered on `cut_point` (wider subtly when holding).
-pub fn cut_flash_envelope(t: f32, cut_point: f32, hold_span: f32) -> f32 {
-    let width = (0.14 + hold_span * 0.25).clamp(0.12, 0.26);
-    let d = ((t - cut_point) / width).abs();
-    if d >= 1.0 {
-        0.0
-    } else {
-        let s = 1.0 - d;
-        s * s
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LogoFrame {
     pub opacity: f32,
@@ -97,101 +57,69 @@ pub struct LogoFrame {
     pub offset_x: f32,
     pub offset_y: f32,
     pub rotation_rad: f32,
-    pub glitch_x: f32,
+    /// How badly the artwork itself is torn into slices, `0..=1`.
+    pub glitch: f32,
 }
 
-/// Broadcast logo choreography: enters smoothly before `hold_start`, hangs rock-solid
-/// at `opacity = 1.0` across the entire `[hold_start, hold_end]` plateau, then exits cleanly.
+/// Emblem choreography. Opacity reaches `1.0` by `hold_start` and stays there until `hold_end`;
+/// movement is driven in seconds by damped springs, so it settles at the same natural speed
+/// whatever the transition length and keeps a slow drift through the hold.
 pub fn logo_transform(
     t_raw: f32,
     hold_start: f32,
     hold_end: f32,
-    cut_point: f32,
+    duration_s: f32,
     anim: LogoAnim,
 ) -> LogoFrame {
     let t = t_raw.clamp(0.0, 1.0);
-    let hs = hold_start.clamp(0.05, cut_point);
-    let he = hold_end.clamp(cut_point, 0.95);
-    let has_hold = (he - hs) > 0.02;
+    let hs = hold_start.clamp(0.05, 0.95);
+    let he = hold_end.clamp(hs, 0.95);
+    let t0 = (hs - 0.10).max(0.02);
+    let t1 = (he + 0.12).min(0.98);
 
-    let (enter, exit, vis) = if has_hold {
-        let e = smoothstep((hs - 0.14).max(0.02), hs + 0.005, t);
-        let x = 1.0 - smoothstep(he - 0.005, (he + 0.14).min(0.98), t);
-        (e, x, (e * x).clamp(0.0, 1.0))
-    } else {
-        let e = smoothstep(cut_point - 0.26, cut_point - 0.04, t);
-        let x = 1.0 - smoothstep(cut_point + 0.04, cut_point + 0.26, t);
-        (e, x, (e * x).clamp(0.0, 1.0))
+    let enter = smoothstep(t0, t0 + (hs - t0) * 0.85, t);
+    let exit = smoothstep(he + 0.005, t1, t);
+    let opacity = enter * (1.0 - exit);
+    if opacity <= 0.0 {
+        return LogoFrame {
+            scale: 1.0,
+            ..Default::default()
+        };
+    }
+
+    let age = ((t - t0) * duration_s).max(0.0);
+    let left = ((t - he) * duration_s).max(0.0);
+    let spring = |freq: f32, damp: f32| (-damp * age).exp() * (freq * age).cos();
+    let drift = 1.0 + 0.035 * age;
+
+    let mut f = LogoFrame {
+        opacity,
+        scale: drift,
+        ..Default::default()
     };
-
     match anim {
-        LogoAnim::None => LogoFrame {
-            opacity: vis,
-            scale: 1.0,
-            ..Default::default()
-        },
-        LogoAnim::Pop => {
-            let pop_in = if enter > 0.0 && enter < 1.0 {
-                0.65 + 0.35 * enter + 0.10 * (enter * PI).sin()
-            } else {
-                0.65 + 0.35 * enter
-            };
-            let s = pop_in * (0.86 + 0.14 * exit);
-            LogoFrame {
-                opacity: vis,
-                scale: s.max(0.1),
-                ..Default::default()
-            }
+        LogoAnim::None => f.scale = 1.0,
+        LogoAnim::Pop => f.scale = drift * (1.0 - 0.72 * spring(17.0, 9.0)) * (1.0 - 0.35 * exit),
+        LogoAnim::Slide => {
+            f.offset_y = 0.34 * spring(11.0, 9.5) - 3.2 * left * left;
         }
-        LogoAnim::Slide => LogoFrame {
-            opacity: vis,
-            scale: 1.0,
-            offset_y: (1.0 - enter) * 0.14 - (1.0 - exit) * 0.10,
-            ..Default::default()
-        },
-        LogoAnim::Spin => LogoFrame {
-            opacity: vis,
-            scale: (0.72 + 0.28 * vis).max(0.1),
-            rotation_rad: (1.0 - enter) * -0.55 + (1.0 - exit) * 0.45,
-            ..Default::default()
-        },
+        LogoAnim::Spin => {
+            f.rotation_rad = -2.4 * spring(8.0, 12.0) + 9.0 * left * left;
+            f.scale = drift * (1.0 - 0.55 * spring(9.0, 9.0)) * (1.0 - 0.5 * exit);
+        }
         LogoAnim::GlitchIn => {
-            let jitter = ((t * 97.0).sin() * 0.6 + (t * 213.0).cos() * 0.4) * (1.0 - vis * 0.92);
-            LogoFrame {
-                opacity: if vis > 0.04 { vis } else { 0.0 },
-                scale: 0.95 + 0.05 * vis,
-                glitch_x: jitter * 0.045,
-                ..Default::default()
-            }
+            f.glitch = ((-6.5 * age).exp() * 1.3 + exit * 1.2).min(1.0);
         }
         LogoAnim::FadePulse => {
-            let breath = if t >= hs && t <= he && has_hold {
-                let hp = (t - hs) / (he - hs);
-                1.0 + 0.035 * (hp * PI).sin()
-            } else {
-                0.92 + 0.08 * vis
-            };
-            LogoFrame {
-                opacity: vis,
-                scale: breath,
-                ..Default::default()
-            }
+            f.scale = 0.94 + 0.06 * enter + 0.028 * (age * 4.2).sin() + 0.05 * exit;
         }
         LogoAnim::ZoomImpact => {
-            let s = if t < hs {
-                1.48 - 0.48 * enter
-            } else if t <= he {
-                1.0
-            } else {
-                1.0 + 0.18 * (1.0 - exit)
-            };
-            LogoFrame {
-                opacity: vis,
-                scale: s.max(0.1),
-                ..Default::default()
-            }
+            f.scale = drift * (1.0 + 2.1 * (-17.0 * age).exp() - 0.10 * spring(24.0, 7.0))
+                + 6.0 * left * left;
         }
     }
+    f.scale = f.scale.max(0.05);
+    f
 }
 
 pub fn audio_mix_gains(mode: AudioFadeMode, t_raw: f32, cut_point: f32) -> (f32, f32) {
@@ -224,12 +152,11 @@ pub fn audio_mix_gains(mode: AudioFadeMode, t_raw: f32, cut_point: f32) -> (f32,
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameUniforms {
     pub t_raw: f32,
-    pub phase_in: f32,
-    pub phase_out: f32,
+    pub duration_s: f32,
     pub hold_start: f32,
     pub hold_end: f32,
-    pub hold_progress: f32,
     pub cut_point: f32,
+    pub easing_id: u32,
     pub style_id: u32,
     pub angle_rad: f32,
     pub layers: u32,
@@ -246,13 +173,16 @@ pub struct FrameUniforms {
     pub fx_anamorphic: f32,
     pub fx_halftone: f32,
     pub fx_particles: f32,
+    pub fx_motion_blur: f32,
+    pub fx_camera: f32,
+    /// `0` at both ends of the transition, `1` across the hold.
     pub fx_env: f32,
-    pub cut_flash: f32,
     pub brand_opacity: f32,
     pub brand_scale: f32,
     pub brand_offset_x: f32,
     pub brand_offset_y: f32,
     pub brand_rotation_rad: f32,
+    pub brand_glitch: f32,
     pub brand_glow: f32,
     pub brand_sheen: f32,
     pub brand_frame_id: u32,
@@ -266,47 +196,23 @@ impl FrameUniforms {
         } else {
             r.recommended_duration_ms
         };
+        let duration_s = active_dur as f32 / 1000.0;
         let t = t_raw.clamp(0.0, 1.0);
         let (hold_start, hold_end) = compute_hold_window(r.cut_point, r.hold_ms, active_dur);
-        let hold_span = (hold_end - hold_start).max(0.0);
-
-        let phase_in_raw = if hold_start > 1e-4 {
-            (t / hold_start).clamp(0.0, 1.0)
+        let fx_env = if t < hold_start {
+            smoothstep(0.0, hold_start, t)
         } else {
-            1.0
-        };
-        let phase_out_raw = if 1.0 - hold_end > 1e-4 {
-            ((t - hold_end) / (1.0 - hold_end)).clamp(0.0, 1.0)
-        } else {
-            0.0
+            1.0 - smoothstep(hold_end, 1.0, t)
         };
 
-        let phase_in = evaluate_easing(r.easing, phase_in_raw);
-        let phase_out = evaluate_easing(r.easing, phase_out_raw);
-
-        let cover_env = if t < hold_start {
-            phase_in
-        } else if t <= hold_end {
-            1.0
-        } else {
-            (1.0 - phase_out).clamp(0.0, 1.0)
-        };
-
-        let hold_progress = if hold_span > 1e-4 {
-            ((t - hold_start) / hold_span).clamp(0.0, 1.0)
-        } else {
-            (t >= r.cut_point) as u8 as f32
-        };
-
-        let lf = logo_transform(t, hold_start, hold_end, r.cut_point, r.logo_anim);
+        let lf = logo_transform(t, hold_start, hold_end, duration_s, r.logo_anim);
         Self {
             t_raw: t,
-            phase_in,
-            phase_out,
+            duration_s,
             hold_start,
             hold_end,
-            hold_progress,
             cut_point: r.cut_point,
+            easing_id: r.easing.id(),
             style_id: r.style.id(),
             angle_rad: r.angle_deg.to_radians(),
             layers: r.layers,
@@ -323,13 +229,15 @@ impl FrameUniforms {
             fx_anamorphic: r.fx_anamorphic,
             fx_halftone: r.fx_halftone,
             fx_particles: r.fx_particles,
-            fx_env: cover_env,
-            cut_flash: cut_flash_envelope(t, r.cut_point, hold_span),
+            fx_motion_blur: r.fx_motion_blur,
+            fx_camera: r.fx_camera,
+            fx_env,
             brand_opacity: lf.opacity,
-            brand_scale: (r.logo_scale * lf.scale).max(0.05),
-            brand_offset_x: lf.offset_x + lf.glitch_x,
+            brand_scale: r.logo_scale * lf.scale,
+            brand_offset_x: lf.offset_x,
             brand_offset_y: lf.offset_y,
             brand_rotation_rad: lf.rotation_rad,
+            brand_glitch: lf.glitch,
             brand_glow: r.logo_glow,
             brand_sheen: r.logo_sheen,
             brand_frame_id: r.brand_frame.id(),

@@ -3,10 +3,9 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
-use std::slice;
 use stinger_core::{
-    audio_mix_gains, builtin_presets, encode_wav_pcm16, render_preview_rgba, synthesize_sfx_pcm,
-    FrameUniforms, StingerRecipe,
+    audio_mix_gains, builtin_presets, encode_wav_pcm16, synthesize_sfx_pcm, FrameUniforms,
+    StingerRecipe,
 };
 
 fn read_cstr(ptr: *const c_char) -> Option<&'static str> {
@@ -167,48 +166,4 @@ pub unsafe extern "C" fn stinger_synthesize_sfx_wav(
     let mut wav = encode_wav_pcm16(&pcm, 48_000);
     wav.shrink_to_fit();
     into_boxed_bytes(wav, out_len)
-}
-
-/// # Safety
-/// `out_rgba` must hold `width * height * 4` writable bytes; `brand_rgba` (if non-null) must hold `brand_w * brand_h * 4` readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn stinger_render_preview_rgba(
-    recipe_json: *const c_char,
-    t: f32,
-    width: u32,
-    height: u32,
-    brand_rgba: *const u8,
-    brand_w: u32,
-    brand_h: u32,
-    out_rgba: *mut u8,
-) {
-    if out_rgba.is_null() || width == 0 || height == 0 {
-        return;
-    }
-    let raw = read_cstr(recipe_json).unwrap_or("{}");
-    let recipe = StingerRecipe::from_json_lossy(raw);
-    let out_len = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    let out_slice = unsafe { slice::from_raw_parts_mut(out_rgba, out_len) };
-
-    let brand_slice = if !brand_rgba.is_null() && brand_w > 0 && brand_h > 0 {
-        let blen = (brand_w as usize)
-            .saturating_mul(brand_h as usize)
-            .saturating_mul(4);
-        Some(unsafe { slice::from_raw_parts(brand_rgba, blen) })
-    } else {
-        None
-    };
-
-    render_preview_rgba(
-        &recipe,
-        t,
-        width,
-        height,
-        brand_slice,
-        brand_w,
-        brand_h,
-        out_slice,
-    );
 }
