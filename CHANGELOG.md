@@ -2,6 +2,18 @@
 
 All notable changes to **OBS Stinger Studio** are documented in this file.
 
+## [1.3.0] — 2026-12-21
+
+### Added
+- **Live Google Fonts Picker (1,900+ fonts, zero API key, zero `Qt6Network.dll`):**
+  - Fetches the live Google Fonts catalog asynchronously via Windows' built-in `winhttp.dll` with a 7-day disk cache in `%APPDATA%\obs-stinger-studio\fonts\`.
+  - Includes live search, category filtering (*Featured Picks*, *All*, *Display*, *Sans Serif*, *Monospace*, *Serif*, *Handwriting*), and 20 curated streamer/cyberpunk/esports featured fonts available offline.
+  - Clicking any Google Font downloads its `.ttf` once in the background, validates font headers, caches it atomically offline, registers it via `QFontDatabase`, and renders a live preview immediately.
+- **Windows System Fonts & Local `.ttf` / `.otf` Files:** Segmented Plexus Forge font picker also lets you search all installed Windows fonts or pick a custom font file from disk.
+- **Tagline Text Styles & Letter Spacing:** 5 fills (*Chrome*, *Solid white*, *Accent*, *Accent gradient*, *Custom colour*) plus `90–145%` letter spacing.
+- **Portable Recipes:** `tagline_font`, `tagline_font_source`, `tagline_font_path`, `tagline_style`, `tagline_color`, and `tagline_spacing` are stored in `StingerRecipe` (fully backward compatible with older `.json` files), preserved across preset switches, and uncached Google Fonts auto-download when imported.
+- **Hardened PE Audit:** Added `Qt6Network.dll` to the forbidden dependency list alongside `Qt6Svg.dll` and debug CRTs.
+
 ## [1.2.1] — 2026-12-21
 
 ### Fixed

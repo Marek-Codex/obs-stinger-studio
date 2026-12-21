@@ -6,7 +6,7 @@
 param()
 
 $ErrorActionPreference = "Stop"
-$Version = "1.2.1"
+$Version = "1.3.0"
 $Root = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $Root "dist"
 $StageRoot = Join-Path $DistDir "stage"
@@ -59,7 +59,7 @@ if ($dumpbin) {
     }
     Write-Host "    Verified $($RequiredExports.Count)/$($RequiredExports.Count) required OBS exports."
 
-    $Forbidden = @("VCRUNTIME140D.dll", "ucrtbased.dll", "Qt6Svg.dll")
+    $Forbidden = @("VCRUNTIME140D.dll", "ucrtbased.dll", "Qt6Svg.dll", "Qt6Network.dll")
     $Imports = & $dumpbin /NOLOGO /DEPENDENTS $DllPath
     foreach ($bad in $Forbidden) {
         if ($Imports | Select-String -SimpleMatch $bad) {

@@ -23,9 +23,9 @@ Traditional video stingers are bulky, locked to one resolution/FPS, and force yo
 - **True 3-Phase Timing (`In → Hold → Out`):** Up to **`3000 ms`** total duration with configurable **`0–1000 ms` Logo Hold / Hang Time** so emblems stay crystal-clear over the invisible cut.
 - **10 Stackable Effects:** **Motion Blur**, **Camera Punch**, **Glow**, **Lens Streaks**, **Sparks and Dust**, **Colour Fringing**, **Film Grain**, **Halftone**, **Glitch**, and **VHS**.
 - **Studio Editor:** Presets and styles as thumbnails that play on hover, a timeline with draggable hold and cut plus the sound's waveform, preview between your own OBS scenes, slow motion, palettes, undo/redo and **Surprise me**.
-- **Animated Logo, Frames & Metallic Sheen:** PNG logo + tagline with 7 animations, 5 procedural **Emblem Frames** (*Minimal Line*, *Tech Brackets*, *Glow Halo*, *Pulse Ring*), and a diagonal **metallic light sheen** sweeping during the Hold plateau.
+- **Animated Logo, Live Google Fonts & Metallic Sheen:** PNG logo + tagline with **1,900+ live Google Fonts** (cached offline via built-in `winhttp.dll`, zero API key), installed Windows fonts, or local `.ttf`/`.otf` files, **5 tagline text styles** (*Chrome*, *Solid white*, *Accent*, *Accent gradient*, *Custom colour*), letter spacing, 7 animations, 5 **Emblem Frames**, and a diagonal **metallic light sheen** sweeping during the Hold plateau.
 - **Built-in Procedural SFX Synth (or Custom `.wav`):** 9 stereo effects (*Air Whoosh*, *Sub Impact*, *Cyber Zap*, *VHS Static*, *Shutter Clack*, *Grunge Rumble*, *Soft Swish*, *CRT Zap*, *Glass Shatter*) synced directly to `hold_start` / `cut_point` / `hold_end`.
-- **14 Curated Presets + Shareable `.json`:** Tiny 1 KB preset files, zero bloat (`Qt6::Core/Gui/Widgets` only — zero `Qt6Svg.dll`).
+- **14 Curated Presets + Shareable `.json`:** Tiny 1 KB preset files, zero bloat (`Qt6::Core/Gui/Widgets` only — zero `Qt6Svg.dll`, zero `Qt6Network.dll`).
 
 ## Quick Start
 
