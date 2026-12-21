@@ -19,13 +19,12 @@ class QLineEdit;
 class QPushButton;
 class QSlider;
 class QSpinBox;
-class QTabWidget;
 
 class StingerPreviewWidget : public QWidget {
     Q_OBJECT
 public:
     explicit StingerPreviewWidget(QWidget *parent = nullptr);
-    void set_frame(const QImage &img, float t, float cut_point);
+    void set_frame(const QImage &img, float t, float cut_point, float hold_start, float hold_end);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -34,6 +33,8 @@ private:
     QImage m_frame;
     float m_t = 0.5f;
     float m_cut_point = 0.5f;
+    float m_hold_start = 0.375f;
+    float m_hold_end = 0.625f;
 };
 
 class StingerStudioDialog : public QDialog {
@@ -63,13 +64,11 @@ private:
     void export_preset_json();
     void reset_to_default();
 
-    // Active OBS transition state
     QComboBox *m_transition_combo = nullptr;
     QLabel *m_status_badge = nullptr;
     QCheckBox *m_sync_duration_cb = nullptr;
     QVector<QString> m_transition_names;
 
-    // Preview & transport
     StingerPreviewWidget *m_preview = nullptr;
     QPushButton *m_play_btn = nullptr;
     QCheckBox *m_loop_cb = nullptr;
@@ -84,18 +83,16 @@ private:
     std::vector<uint8_t> m_preview_rgba;
     std::vector<uint8_t> m_sfx_wav_buf;
 
-    // Presets
     QJsonArray m_presets;
     QVector<QPushButton *> m_preset_buttons;
 
-    // Recipe state
     QJsonObject m_recipe;
     QString m_col_primary = "#0B0C0E";
     QString m_col_secondary = "#17181C";
     QString m_col_accent = "#3CA0FF";
     bool m_updating_ui = false;
 
-    // Tab 1: Motion & Style
+    // Tab 1: Motion & Timing
     QComboBox *m_style_combo = nullptr;
     QComboBox *m_easing_combo = nullptr;
     QSlider *m_angle_slider = nullptr;
@@ -106,8 +103,10 @@ private:
     QComboBox *m_iris_combo = nullptr;
     QSlider *m_cut_slider = nullptr;
     QLabel *m_cut_val = nullptr;
+    QSlider *m_hold_slider = nullptr;
+    QLabel *m_hold_val = nullptr;
 
-    // Tab 2: Visual FX
+    // Tab 2: Visual FX (8 stackable modifiers)
     QSlider *m_glitch_slider = nullptr;
     QLabel *m_glitch_val = nullptr;
     QSlider *m_vhs_slider = nullptr;
@@ -118,6 +117,12 @@ private:
     QLabel *m_grunge_val = nullptr;
     QSlider *m_glow_slider = nullptr;
     QLabel *m_glow_val = nullptr;
+    QSlider *m_anamorphic_slider = nullptr;
+    QLabel *m_anamorphic_val = nullptr;
+    QSlider *m_halftone_slider = nullptr;
+    QLabel *m_halftone_val = nullptr;
+    QSlider *m_particles_slider = nullptr;
+    QLabel *m_particles_val = nullptr;
 
     // Tab 3: Brand & Colors
     QPushButton *m_pri_btn = nullptr;
@@ -127,8 +132,11 @@ private:
     QSlider *m_logo_scale_slider = nullptr;
     QLabel *m_logo_scale_val = nullptr;
     QComboBox *m_logo_anim_combo = nullptr;
+    QComboBox *m_brand_frame_combo = nullptr;
     QSlider *m_logo_glow_slider = nullptr;
     QLabel *m_logo_glow_val = nullptr;
+    QSlider *m_logo_sheen_slider = nullptr;
+    QLabel *m_logo_sheen_val = nullptr;
     QLineEdit *m_tagline_edit = nullptr;
 
     // Tab 4: Audio & Presets

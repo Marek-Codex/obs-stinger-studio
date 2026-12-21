@@ -41,8 +41,8 @@
 
 namespace {
 
-constexpr uint32_t kPreviewW = 384;
-constexpr uint32_t kPreviewH = 216;
+constexpr uint32_t kPreviewW = 480;
+constexpr uint32_t kPreviewH = 270;
 
 std::string take_cstr(char *ptr)
 {
@@ -56,16 +56,17 @@ std::string take_cstr(char *ptr)
 QString style_id_from_index(int i)
 {
     static const char *kIds[] = {
-        "ribbon_slash",    "blast_doors",   "kinetic_chevrons", "cyber_tear",
-        "liquid_wave",     "geometric_iris","venetian_slats",   "whip_pan",
-        "pixel_mosaic",    "grunge_matte",
+        "ribbon_slash",    "blast_doors",    "kinetic_chevrons", "cyber_tear",
+        "liquid_wave",     "geometric_iris", "venetian_slats",   "whip_pan",
+        "pixel_mosaic",    "grunge_matte",   "shatter_glass",    "crt_power_off",
+        "ink_bloom",       "radial_radar",
     };
-    return (i >= 0 && i < 10) ? kIds[i] : kIds[0];
+    return (i >= 0 && i < 14) ? kIds[i] : kIds[0];
 }
 
 int index_from_style_id(const QString &id)
 {
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 14; i++) {
         if (style_id_from_index(i) == id)
             return i;
     }
@@ -102,17 +103,33 @@ int index_from_logo_anim_id(const QString &id)
     return 1;
 }
 
+QString frame_id_from_index(int i)
+{
+    static const char *kIds[] = {"none", "minimal_line", "tech_brackets", "glow_halo", "pulse_ring"};
+    return (i >= 0 && i < 5) ? kIds[i] : kIds[0];
+}
+
+int index_from_frame_id(const QString &id)
+{
+    for (int i = 0; i < 5; i++) {
+        if (frame_id_from_index(i) == id)
+            return i;
+    }
+    return 0;
+}
+
 QString sfx_id_from_index(int i)
 {
-    static const char *kIds[] = {"none",       "air_whoosh",    "sub_impact",
-                                 "cyber_zap",  "vhs_static",    "shutter_clack",
-                                 "grunge_rumble", "soft_swish", "custom_wav"};
-    return (i >= 0 && i < 9) ? kIds[i] : kIds[1];
+    static const char *kIds[] = {"none",          "air_whoosh",    "sub_impact",
+                                 "cyber_zap",     "vhs_static",    "shutter_clack",
+                                 "grunge_rumble", "soft_swish",    "crt_zap",
+                                 "glass_shatter", "custom_wav"};
+    return (i >= 0 && i < 11) ? kIds[i] : kIds[1];
 }
 
 int index_from_sfx_id(const QString &id)
 {
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 11; i++) {
         if (sfx_id_from_index(i) == id)
             return i;
     }
@@ -180,7 +197,7 @@ QWidget *make_slider_row(QSlider *slider, QLabel *val_label)
     l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(10);
     l->addWidget(slider, 1);
-    val_label->setMinimumWidth(46);
+    val_label->setMinimumWidth(52);
     val_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     val_label->setObjectName("MonoValue");
     l->addWidget(val_label);
@@ -191,15 +208,18 @@ QWidget *make_slider_row(QSlider *slider, QLabel *val_label)
 
 StingerPreviewWidget::StingerPreviewWidget(QWidget *parent) : QWidget(parent)
 {
-    setMinimumSize(384, 216);
+    setMinimumSize(440, 248);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
 
-void StingerPreviewWidget::set_frame(const QImage &img, float t, float cut_point)
+void StingerPreviewWidget::set_frame(const QImage &img, float t, float cut_point,
+                                     float hold_start, float hold_end)
 {
     m_frame = img;
     m_t = std::clamp(t, 0.0f, 1.0f);
     m_cut_point = std::clamp(cut_point, 0.25f, 0.75f);
+    m_hold_start = std::clamp(hold_start, 0.0f, m_cut_point);
+    m_hold_end = std::clamp(hold_end, m_cut_point, 1.0f);
     update();
 }
 
@@ -224,17 +244,17 @@ void StingerPreviewWidget::paintEvent(QPaintEvent *)
         draw_rect = QRectF(4.0f, (height() - h) * 0.5f, w, h);
     }
 
-    p.setPen(QPen(QColor(255, 255, 255, 20), 1.0));
+    p.setPen(QPen(QColor(255, 255, 255, 22), 1.0));
     p.drawRoundedRect(draw_rect.adjusted(-0.5, -0.5, 0.5, 0.5), 8.0, 8.0);
 
     if (!m_frame.isNull()) {
         p.drawImage(draw_rect, m_frame);
     }
 
-    // Subtle Scene A / Scene B pill indicator
+    // Scene A / Scene B pill
     const bool show_b = m_t >= m_cut_point;
     QRectF badge(draw_rect.left() + 10.0, draw_rect.top() + 10.0, 74.0, 22.0);
-    p.setBrush(show_b ? QColor(160, 60, 255, 190) : QColor(60, 160, 255, 190));
+    p.setBrush(show_b ? QColor(160, 60, 255, 195) : QColor(60, 160, 255, 195));
     p.setPen(Qt::NoPen);
     p.drawRoundedRect(badge, 6.0, 6.0);
     p.setPen(show_b ? QColor("#ECEDEF") : QColor("#06121F"));
@@ -242,21 +262,37 @@ void StingerPreviewWidget::paintEvent(QPaintEvent *)
     p.setFont(f);
     p.drawText(badge, Qt::AlignCenter, show_b ? "SCENE B" : "SCENE A");
 
-    // Progress bar + cut-point tick along bottom edge of preview frame
-    const float bar_y = static_cast<float>(draw_rect.bottom()) - 4.0f;
-    QRectF bar_bg(draw_rect.left(), bar_y, draw_rect.width(), 4.0);
-    p.fillRect(bar_bg, QColor(0, 0, 0, 160));
-    QRectF bar_fg(draw_rect.left(), bar_y, draw_rect.width() * m_t, 4.0);
+    // Live 3-phase pill (IN / HOLD / OUT)
+    const bool in_hold = m_t >= m_hold_start && m_t <= m_hold_end && (m_hold_end - m_hold_start) > 0.01f;
+    const QString phase_txt = in_hold ? "HOLD" : (m_t < m_hold_start ? "IN" : "OUT");
+    QRectF pbadge(draw_rect.right() - 62.0, draw_rect.top() + 10.0, 52.0, 22.0);
+    p.setBrush(in_hold ? QColor(240, 179, 90, 210) : QColor(17, 18, 21, 185));
+    p.drawRoundedRect(pbadge, 6.0, 6.0);
+    p.setPen(in_hold ? QColor("#06121F") : QColor("#A4A7AE"));
+    p.drawText(pbadge, Qt::AlignCenter, phase_txt);
+
+    // Timeline bar + translucent Hold Plateau band + amber Cut Point tick
+    const float bar_y = static_cast<float>(draw_rect.bottom()) - 5.0f;
+    QRectF bar_bg(draw_rect.left(), bar_y, draw_rect.width(), 5.0);
+    p.fillRect(bar_bg, QColor(0, 0, 0, 175));
+
+    if (m_hold_end > m_hold_start + 0.005f) {
+        const float hx0 = static_cast<float>(draw_rect.left() + draw_rect.width() * m_hold_start);
+        const float hx1 = static_cast<float>(draw_rect.left() + draw_rect.width() * m_hold_end);
+        p.fillRect(QRectF(hx0, bar_y - 2.0f, hx1 - hx0, 7.0f), QColor(60, 160, 255, 115));
+    }
+
+    QRectF bar_fg(draw_rect.left(), bar_y, draw_rect.width() * m_t, 5.0);
     p.fillRect(bar_fg, QColor("#3CA0FF"));
     const float cut_x = static_cast<float>(draw_rect.left() + draw_rect.width() * m_cut_point);
-    p.fillRect(QRectF(cut_x - 1.0f, bar_y - 3.0f, 2.0f, 7.0f), QColor("#F0B35A"));
+    p.fillRect(QRectF(cut_x - 1.0f, bar_y - 4.0f, 2.0f, 9.0f), QColor("#F0B35A"));
 }
 
 StingerStudioDialog::StingerStudioDialog(QWidget *parent) : QDialog(parent)
 {
     setWindowTitle("Stinger Studio — Plexus Forge");
-    resize(1040, 660);
-    setMinimumSize(900, 580);
+    resize(1120, 710);
+    setMinimumSize(980, 620);
     m_preview_rgba.resize(kPreviewW * kPreviewH * 4, 255);
 
     load_presets();
@@ -315,13 +351,13 @@ void StingerStudioDialog::build_ui()
     root->setContentsMargins(16, 14, 16, 14);
     root->setSpacing(12);
 
-    // Top bar: Transition picker + Refresh + status badge
+    // Top bar
     auto *top_bar = new QHBoxLayout();
     auto *title_lbl = new QLabel("STINGER STUDIO");
     title_lbl->setObjectName("TitleLabel");
     top_bar->addWidget(title_lbl);
 
-    auto *ver_chip = new QLabel("v1.0.0");
+    auto *ver_chip = new QLabel("v1.1.0");
     ver_chip->setObjectName("VersionChip");
     top_bar->addWidget(ver_chip);
 
@@ -356,18 +392,16 @@ void StingerStudioDialog::build_ui()
     top_bar->addWidget(m_status_badge);
     root->addLayout(top_bar);
 
-    // Main split body
     auto *body = new QHBoxLayout();
     body->setSpacing(14);
 
-    // Left column: Preview + Transport + 10-Preset Quick Grid
+    // Left column: Preview + Transport + 14-Preset Grid (2x7)
     auto *left = new QVBoxLayout();
     left->setSpacing(10);
 
     m_preview = new StingerPreviewWidget();
     left->addWidget(m_preview, 1);
 
-    // Scrubber + readout
     auto *scrub_row = new QHBoxLayout();
     m_timeline = new QSlider(Qt::Horizontal);
     m_timeline->setRange(0, 1000);
@@ -382,14 +416,13 @@ void StingerStudioDialog::build_ui()
     });
     scrub_row->addWidget(m_timeline, 1);
 
-    m_time_label = new QLabel("50% · 425 ms");
+    m_time_label = new QLabel("50% · 700 ms");
     m_time_label->setObjectName("MonoValue");
-    m_time_label->setMinimumWidth(100);
+    m_time_label->setMinimumWidth(112);
     m_time_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     scrub_row->addWidget(m_time_label);
     left->addLayout(scrub_row);
 
-    // Transport buttons
     auto *transport = new QHBoxLayout();
     m_play_btn = new QPushButton("Pause");
     connect(m_play_btn, &QPushButton::clicked, this, [this]() {
@@ -414,17 +447,16 @@ void StingerStudioDialog::build_ui()
     dur_lbl->setObjectName("MutedLabel");
     transport->addWidget(dur_lbl);
     m_duration_spin = new QSpinBox();
-    m_duration_spin->setRange(300, 2500);
+    m_duration_spin->setRange(300, 3000);
     m_duration_spin->setSingleStep(50);
     m_duration_spin->setSuffix(" ms");
-    m_duration_spin->setValue(850);
+    m_duration_spin->setValue(1400);
     connect(m_duration_spin, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int) { on_recipe_edited(false); });
     transport->addWidget(m_duration_spin);
     left->addLayout(transport);
 
-    // 10-Preset Quick Grid
-    auto *preset_group = new QGroupBox("Quick Starter Presets");
+    auto *preset_group = new QGroupBox("Starter Presets (14)");
     auto *preset_grid = new QGridLayout(preset_group);
     preset_grid->setContentsMargins(10, 12, 10, 10);
     preset_grid->setSpacing(6);
@@ -440,7 +472,7 @@ void StingerStudioDialog::build_ui()
             m_play_btn->setText("Pause");
             m_last_tick_ms = QDateTime::currentMSecsSinceEpoch();
         });
-        preset_grid->addWidget(btn, i / 5, i % 5);
+        preset_grid->addWidget(btn, i / 7, i % 7);
         m_preset_buttons.push_back(btn);
     }
     left->addWidget(preset_group);
@@ -448,18 +480,19 @@ void StingerStudioDialog::build_ui()
 
     // Right column: 4-tab inspector
     auto *tabs = new QTabWidget();
-    tabs->setMinimumWidth(390);
+    tabs->setMinimumWidth(405);
 
-    // Tab 1: Motion & Style
+    // Tab 1: Motion & Timing
     auto *tab_motion = new QWidget();
     auto *mf = new QFormLayout(tab_motion);
-    mf->setSpacing(12);
+    mf->setSpacing(11);
     mf->setContentsMargins(14, 16, 14, 14);
 
     m_style_combo = new QComboBox();
     m_style_combo->addItems({"Ribbon Slash", "Blast Doors", "Kinetic Chevrons", "Cyber Tear",
-                             "Liquid Wave", "Geometric Iris", "Venetian Slats", "Whip Pan + Flash",
-                             "Pixel Mosaic", "Grunge Matte"});
+                             "Liquid Wave", "Geometric Iris", "Venetian Slats", "Whip Pan + Blur",
+                             "Pixel Mosaic", "Grunge Matte", "Shatter Glass", "CRT Power Off",
+                             "Ink Bloom", "Radial Radar"});
     connect(m_style_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this](int) { on_recipe_edited(false); });
     mf->addRow("Style", m_style_combo);
@@ -469,6 +502,13 @@ void StingerStudioDialog::build_ui()
     connect(m_easing_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this](int) { on_recipe_edited(false); });
     mf->addRow("Easing Curve", m_easing_combo);
+
+    m_hold_slider = new QSlider(Qt::Horizontal);
+    m_hold_slider->setRange(0, 1000);
+    m_hold_slider->setSingleStep(25);
+    m_hold_val = new QLabel("350 ms");
+    connect(m_hold_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
+    mf->addRow("Logo Hold Time", make_slider_row(m_hold_slider, m_hold_val));
 
     m_angle_slider = new QSlider(Qt::Horizontal);
     m_angle_slider->setRange(0, 360);
@@ -502,16 +542,17 @@ void StingerStudioDialog::build_ui()
     mf->addRow("Cut Point", make_slider_row(m_cut_slider, m_cut_val));
 
     auto *tip = new QLabel(
-        "The amber tick on the preview bar marks the exact invisible Scene A → Scene B cut point.");
+        "Blue band = full-coverage HOLD plateau (up to 1000 ms) so your logo hangs cleanly "
+        "while Scene A swaps to Scene B at the amber tick.");
     tip->setWordWrap(true);
     tip->setObjectName("MutedLabel");
     mf->addRow(tip);
     tabs->addTab(tab_motion, "Motion");
 
-    // Tab 2: Visual FX
+    // Tab 2: 8 Stackable Visual FX
     auto *tab_fx = new QWidget();
     auto *ff = new QFormLayout(tab_fx);
-    ff->setSpacing(14);
+    ff->setSpacing(11);
     ff->setContentsMargins(14, 16, 14, 14);
 
     m_glitch_slider = new QSlider(Qt::Horizontal);
@@ -528,33 +569,51 @@ void StingerStudioDialog::build_ui()
 
     m_chroma_slider = new QSlider(Qt::Horizontal);
     m_chroma_slider->setRange(0, 100);
-    m_chroma_val = new QLabel("15%");
+    m_chroma_val = new QLabel("16%");
     connect(m_chroma_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
     ff->addRow("Chromatic Split", make_slider_row(m_chroma_slider, m_chroma_val));
 
     m_grunge_slider = new QSlider(Qt::Horizontal);
     m_grunge_slider->setRange(0, 100);
-    m_grunge_val = new QLabel("12%");
+    m_grunge_val = new QLabel("14%");
     connect(m_grunge_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
     ff->addRow("Grunge Grain", make_slider_row(m_grunge_slider, m_grunge_val));
 
     m_glow_slider = new QSlider(Qt::Horizontal);
     m_glow_slider->setRange(0, 100);
-    m_glow_val = new QLabel("65%");
+    m_glow_val = new QLabel("72%");
     connect(m_glow_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
     ff->addRow("Edge Glow / Flash", make_slider_row(m_glow_slider, m_glow_val));
 
+    m_anamorphic_slider = new QSlider(Qt::Horizontal);
+    m_anamorphic_slider->setRange(0, 100);
+    m_anamorphic_val = new QLabel("30%");
+    connect(m_anamorphic_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
+    ff->addRow("Anamorphic Flare", make_slider_row(m_anamorphic_slider, m_anamorphic_val));
+
+    m_halftone_slider = new QSlider(Qt::Horizontal);
+    m_halftone_slider->setRange(0, 100);
+    m_halftone_val = new QLabel("12%");
+    connect(m_halftone_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
+    ff->addRow("Tech Halftone Grid", make_slider_row(m_halftone_slider, m_halftone_val));
+
+    m_particles_slider = new QSlider(Qt::Horizontal);
+    m_particles_slider->setRange(0, 100);
+    m_particles_val = new QLabel("28%");
+    connect(m_particles_slider, &QSlider::valueChanged, this, [this](int) { on_recipe_edited(false); });
+    ff->addRow("Ember Sparks", make_slider_row(m_particles_slider, m_particles_val));
+
     auto *fx_tip = new QLabel(
-        "All 5 FX modifiers stack in real time inside a single GPU shader pass — combine Glitch + VHS + Grunge freely.");
+        "All 8 FX modifiers stack inside one real-time GPU shader pass with 2.5D edge shadows.");
     fx_tip->setWordWrap(true);
     fx_tip->setObjectName("MutedLabel");
     ff->addRow(fx_tip);
-    tabs->addTab(tab_fx, "FX");
+    tabs->addTab(tab_fx, "FX (8)");
 
     // Tab 3: Brand & Colors
     auto *tab_brand = new QWidget();
     auto *bf = new QFormLayout(tab_brand);
-    bf->setSpacing(12);
+    bf->setSpacing(10);
     bf->setContentsMargins(14, 16, 14, 14);
 
     m_pri_btn = new QPushButton();
@@ -600,9 +659,15 @@ void StingerStudioDialog::build_ui()
     });
     bf->addRow("Tagline", m_tagline_edit);
 
+    m_brand_frame_combo = new QComboBox();
+    m_brand_frame_combo->addItems({"None", "Minimal Line", "Tech Brackets", "Glow Halo", "Pulse Ring"});
+    connect(m_brand_frame_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { on_recipe_edited(false); });
+    bf->addRow("Emblem Frame", m_brand_frame_combo);
+
     m_logo_scale_slider = new QSlider(Qt::Horizontal);
     m_logo_scale_slider->setRange(15, 90);
-    m_logo_scale_val = new QLabel("42%");
+    m_logo_scale_val = new QLabel("44%");
     connect(m_logo_scale_slider, &QSlider::valueChanged, this,
             [this](int) { on_recipe_edited(false); });
     bf->addRow("Logo Scale", make_slider_row(m_logo_scale_slider, m_logo_scale_val));
@@ -615,10 +680,17 @@ void StingerStudioDialog::build_ui()
 
     m_logo_glow_slider = new QSlider(Qt::Horizontal);
     m_logo_glow_slider->setRange(0, 100);
-    m_logo_glow_val = new QLabel("55%");
+    m_logo_glow_val = new QLabel("60%");
     connect(m_logo_glow_slider, &QSlider::valueChanged, this,
             [this](int) { on_recipe_edited(false); });
     bf->addRow("Logo Glow", make_slider_row(m_logo_glow_slider, m_logo_glow_val));
+
+    m_logo_sheen_slider = new QSlider(Qt::Horizontal);
+    m_logo_sheen_slider->setRange(0, 100);
+    m_logo_sheen_val = new QLabel("65%");
+    connect(m_logo_sheen_slider, &QSlider::valueChanged, this,
+            [this](int) { on_recipe_edited(false); });
+    bf->addRow("Metallic Sheen", make_slider_row(m_logo_sheen_slider, m_logo_sheen_val));
     tabs->addTab(tab_brand, "Brand");
 
     // Tab 4: Audio & Presets
@@ -629,7 +701,8 @@ void StingerStudioDialog::build_ui()
 
     m_sfx_combo = new QComboBox();
     m_sfx_combo->addItems({"None", "Air Whoosh", "Sub Impact", "Cyber Zap", "VHS Static",
-                           "Shutter Clack", "Grunge Rumble", "Soft Swish", "Custom WAV"});
+                           "Shutter Clack", "Grunge Rumble", "Soft Swish", "CRT Zap",
+                           "Glass Shatter", "Custom WAV"});
     connect(m_sfx_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this](int) { on_recipe_edited(false); });
     af->addRow("SFX Engine", m_sfx_combo);
@@ -646,7 +719,7 @@ void StingerStudioDialog::build_ui()
             QFileDialog::getOpenFileName(this, "Select WAV Sound Effect", QString(), "WAV Audio (*.wav)");
         if (!path.isEmpty()) {
             m_wav_edit->setText(path);
-            m_sfx_combo->setCurrentIndex(8);
+            m_sfx_combo->setCurrentIndex(10);
             on_recipe_edited(false);
         }
     });
@@ -731,7 +804,7 @@ void StingerStudioDialog::apply_smoke_theme()
         QTabBar::tab:hover:!selected { color: #ECEDEF; background: rgba(255,255,255,0.04); }
         QPushButton { background: #17181C; color: #ECEDEF; border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; padding: 6px 12px; font-weight: 500; }
         QPushButton:hover { background: #1E2024; }
-        QPushButton#PresetCard { font-size: 11px; padding: 7px 6px; border-radius: 7px; }
+        QPushButton#PresetCard { font-size: 11px; padding: 6px 4px; border-radius: 7px; }
         QPushButton#PrimaryBtn { background: #3CA0FF; color: #06121F; border: none; font-weight: 700; padding: 6px 20px; }
         QPushButton#PrimaryBtn:hover { background: #5CB0FF; }
         QComboBox, QSpinBox, QLineEdit { background: #17181C; color: #ECEDEF; border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; padding: 5px 9px; }
@@ -818,7 +891,7 @@ void StingerStudioDialog::load_recipe_object(const QJsonObject &obj, bool rebuil
 QJsonObject StingerStudioDialog::current_recipe_object() const
 {
     QJsonObject o;
-    o["schema_version"] = 1;
+    o["schema_version"] = 2;
     o["style"] = style_id_from_index(m_style_combo->currentIndex());
     o["easing"] = easing_id_from_index(m_easing_combo->currentIndex());
     o["primary_color"] = m_col_primary;
@@ -829,15 +902,21 @@ QJsonObject StingerStudioDialog::current_recipe_object() const
     o["softness"] = m_softness_slider->value() / 100.0;
     o["cut_point"] = m_cut_slider->value() / 100.0;
     o["iris_sides"] = iris_sides_from_index(m_iris_combo->currentIndex());
+    o["hold_ms"] = m_hold_slider->value();
     o["fx_glitch"] = m_glitch_slider->value() / 100.0;
     o["fx_vhs"] = m_vhs_slider->value() / 100.0;
     o["fx_chromatic"] = m_chroma_slider->value() / 100.0;
     o["fx_grunge"] = m_grunge_slider->value() / 100.0;
     o["fx_glow"] = m_glow_slider->value() / 100.0;
+    o["fx_anamorphic"] = m_anamorphic_slider->value() / 100.0;
+    o["fx_halftone"] = m_halftone_slider->value() / 100.0;
+    o["fx_particles"] = m_particles_slider->value() / 100.0;
     o["logo_path"] = m_logo_edit->text().trimmed();
     o["logo_scale"] = m_logo_scale_slider->value() / 100.0;
     o["logo_anim"] = logo_anim_id_from_index(m_logo_anim_combo->currentIndex());
+    o["brand_frame"] = frame_id_from_index(m_brand_frame_combo->currentIndex());
     o["logo_glow"] = m_logo_glow_slider->value() / 100.0;
+    o["logo_sheen"] = m_logo_sheen_slider->value() / 100.0;
     o["tagline"] = m_tagline_edit->text().trimmed();
     o["sfx_kind"] = sfx_id_from_index(m_sfx_combo->currentIndex());
     o["sfx_custom_wav_path"] = m_wav_edit->text().trimmed();
@@ -867,6 +946,7 @@ void StingerStudioDialog::sync_widgets_from_recipe()
     update_color_button(m_sec_btn, m_col_secondary);
     update_color_button(m_acc_btn, m_col_accent);
 
+    m_hold_slider->setValue(m_recipe.value("hold_ms").toInt(350));
     m_angle_slider->setValue(static_cast<int>(std::round(m_recipe.value("angle_deg").toDouble(24))));
     m_layers_spin->setValue(m_recipe.value("layers").toInt(3));
     m_softness_slider->setValue(static_cast<int>(std::round(m_recipe.value("softness").toDouble(0.08) * 100)));
@@ -875,23 +955,29 @@ void StingerStudioDialog::sync_widgets_from_recipe()
 
     m_glitch_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_glitch").toDouble(0) * 100)));
     m_vhs_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_vhs").toDouble(0) * 100)));
-    m_chroma_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_chromatic").toDouble(0.15) * 100)));
-    m_grunge_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_grunge").toDouble(0.12) * 100)));
-    m_glow_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_glow").toDouble(0.65) * 100)));
+    m_chroma_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_chromatic").toDouble(0.16) * 100)));
+    m_grunge_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_grunge").toDouble(0.14) * 100)));
+    m_glow_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_glow").toDouble(0.72) * 100)));
+    m_anamorphic_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_anamorphic").toDouble(0.30) * 100)));
+    m_halftone_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_halftone").toDouble(0.12) * 100)));
+    m_particles_slider->setValue(static_cast<int>(std::round(m_recipe.value("fx_particles").toDouble(0.28) * 100)));
 
     m_logo_edit->setText(m_recipe.value("logo_path").toString());
     m_tagline_edit->setText(m_recipe.value("tagline").toString());
-    m_logo_scale_slider->setValue(static_cast<int>(std::round(m_recipe.value("logo_scale").toDouble(0.42) * 100)));
+    m_brand_frame_combo->setCurrentIndex(index_from_frame_id(m_recipe.value("brand_frame").toString("none")));
+    m_logo_scale_slider->setValue(static_cast<int>(std::round(m_recipe.value("logo_scale").toDouble(0.44) * 100)));
     m_logo_anim_combo->setCurrentIndex(index_from_logo_anim_id(m_recipe.value("logo_anim").toString("pop")));
-    m_logo_glow_slider->setValue(static_cast<int>(std::round(m_recipe.value("logo_glow").toDouble(0.55) * 100)));
+    m_logo_glow_slider->setValue(static_cast<int>(std::round(m_recipe.value("logo_glow").toDouble(0.60) * 100)));
+    m_logo_sheen_slider->setValue(static_cast<int>(std::round(m_recipe.value("logo_sheen").toDouble(0.65) * 100)));
 
     m_sfx_combo->setCurrentIndex(index_from_sfx_id(m_recipe.value("sfx_kind").toString("air_whoosh")));
     m_wav_edit->setText(m_recipe.value("sfx_custom_wav_path").toString());
     m_sfx_vol_slider->setValue(static_cast<int>(std::round(m_recipe.value("sfx_volume_db").toDouble(-6))));
     m_sfx_pitch_slider->setValue(static_cast<int>(std::round(m_recipe.value("sfx_pitch").toDouble(1.0) * 100)));
     m_audio_fade_combo->setCurrentIndex(index_from_fade_id(m_recipe.value("audio_fade_mode").toString("crossfade")));
-    m_duration_spin->setValue(m_recipe.value("recommended_duration_ms").toInt(850));
+    m_duration_spin->setValue(m_recipe.value("recommended_duration_ms").toInt(1400));
 
+    m_hold_val->setText(QString("%1 ms").arg(m_hold_slider->value()));
     m_angle_val->setText(QString("%1°").arg(m_angle_slider->value()));
     m_softness_val->setText(QString("%1%").arg(m_softness_slider->value()));
     m_cut_val->setText(QString("%1%").arg(m_cut_slider->value()));
@@ -900,8 +986,12 @@ void StingerStudioDialog::sync_widgets_from_recipe()
     m_chroma_val->setText(QString("%1%").arg(m_chroma_slider->value()));
     m_grunge_val->setText(QString("%1%").arg(m_grunge_slider->value()));
     m_glow_val->setText(QString("%1%").arg(m_glow_slider->value()));
+    m_anamorphic_val->setText(QString("%1%").arg(m_anamorphic_slider->value()));
+    m_halftone_val->setText(QString("%1%").arg(m_halftone_slider->value()));
+    m_particles_val->setText(QString("%1%").arg(m_particles_slider->value()));
     m_logo_scale_val->setText(QString("%1%").arg(m_logo_scale_slider->value()));
     m_logo_glow_val->setText(QString("%1%").arg(m_logo_glow_slider->value()));
+    m_logo_sheen_val->setText(QString("%1%").arg(m_logo_sheen_slider->value()));
     m_sfx_vol_val->setText(QString("%1 dB").arg(m_sfx_vol_slider->value()));
     m_sfx_pitch_val->setText(QString("%1×").arg(m_sfx_pitch_slider->value() / 100.0, 0, 'f', 2));
     m_updating_ui = false;
@@ -911,6 +1001,7 @@ void StingerStudioDialog::on_recipe_edited(bool rebuild_brand)
 {
     if (m_updating_ui)
         return;
+    m_hold_val->setText(QString("%1 ms").arg(m_hold_slider->value()));
     m_angle_val->setText(QString("%1°").arg(m_angle_slider->value()));
     m_softness_val->setText(QString("%1%").arg(m_softness_slider->value()));
     m_cut_val->setText(QString("%1%").arg(m_cut_slider->value()));
@@ -919,8 +1010,12 @@ void StingerStudioDialog::on_recipe_edited(bool rebuild_brand)
     m_chroma_val->setText(QString("%1%").arg(m_chroma_slider->value()));
     m_grunge_val->setText(QString("%1%").arg(m_grunge_slider->value()));
     m_glow_val->setText(QString("%1%").arg(m_glow_slider->value()));
+    m_anamorphic_val->setText(QString("%1%").arg(m_anamorphic_slider->value()));
+    m_halftone_val->setText(QString("%1%").arg(m_halftone_slider->value()));
+    m_particles_val->setText(QString("%1%").arg(m_particles_slider->value()));
     m_logo_scale_val->setText(QString("%1%").arg(m_logo_scale_slider->value()));
     m_logo_glow_val->setText(QString("%1%").arg(m_logo_glow_slider->value()));
+    m_logo_sheen_val->setText(QString("%1%").arg(m_logo_sheen_slider->value()));
     m_sfx_vol_val->setText(QString("%1 dB").arg(m_sfx_vol_slider->value()));
     m_sfx_pitch_val->setText(QString("%1×").arg(m_sfx_pitch_slider->value() / 100.0, 0, 'f', 2));
 
@@ -937,22 +1032,24 @@ void StingerStudioDialog::render_preview_now()
     const uint8_t *bptr = nullptr;
     uint32_t bw = 0;
     uint32_t bh = 0;
-    QImage brand_rgba;
     if (!m_brand_image.isNull()) {
-        brand_rgba = m_brand_image;
-        bptr = brand_rgba.constBits();
-        bw = static_cast<uint32_t>(brand_rgba.width());
-        bh = static_cast<uint32_t>(brand_rgba.height());
+        bptr = m_brand_image.constBits();
+        bw = static_cast<uint32_t>(m_brand_image.width());
+        bh = static_cast<uint32_t>(m_brand_image.height());
     }
 
     stinger_render_preview_rgba(json.c_str(), m_t, kPreviewW, kPreviewH, bptr, bw, bh,
                                 m_preview_rgba.data());
     QImage img(m_preview_rgba.data(), kPreviewW, kPreviewH, kPreviewW * 4, QImage::Format_RGBA8888);
-    const float cp = m_cut_slider->value() / 100.0f;
-    m_preview->set_frame(img.copy(), m_t, cp);
+
+    StingerFrameUniforms uf{};
+    stinger_compute_uniforms(json.c_str(), m_t, static_cast<uint32_t>(m_duration_spin->value()),
+                             &uf);
+    m_preview->set_frame(img.copy(), m_t, uf.cut_point, uf.hold_start, uf.hold_end);
 
     const int ms = static_cast<int>(std::round(m_t * m_duration_spin->value()));
-    m_time_label->setText(QString("%1% · %2 ms").arg(static_cast<int>(std::round(m_t * 100.0f))).arg(ms));
+    m_time_label->setText(
+        QString("%1% · %2 ms").arg(static_cast<int>(std::round(m_t * 100.0f))).arg(ms));
 }
 
 void StingerStudioDialog::update_color_button(QPushButton *btn, const QString &hex)

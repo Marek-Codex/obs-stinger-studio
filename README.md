@@ -19,16 +19,16 @@
 
 Traditional video stingers are bulky, locked to one resolution/FPS, and force you back into After Effects every time you rebrand. **OBS Stinger Studio** renders every frame procedurally on your GPU in a single shader pass (`< 1 ms`), mixes synthesized stereo SFX in real time, and gives you a live 60 fps **Plexus Forge** editor right inside OBS.
 
-- **10 Procedural Transition Styles:** *Ribbon Slash*, *Blast Doors*, *Kinetic Chevrons*, *Cyber Tear*, *Liquid Wave*, *Geometric Iris*, *Venetian Slats*, *Whip Pan + Flash*, *Pixel Mosaic*, and *Grunge Matte*.
-- **5 Stackable Visual FX Modifiers:** Combine **Glitch & Tear**, **VHS Distortion** (tracking bar, tape wobble, scanlines, snow), **Chromatic RGB Split**, **Grunge Grain & Vignette**, and **Edge Glow / Cut Flash** freely.
-- **Animated Logo & Tagline:** Drop in any PNG logo and/or tagline with 7 animations (*Pop*, *Slide*, *Spin*, *Glitch In*, *Fade Pulse*, *Zoom Impact*) timed automatically around your cut point.
-- **Built-in Procedural SFX Synth (or Custom `.wav`):** Generates stereo *Air Whoosh*, *Sub Impact*, *Cyber Zap*, *VHS Static*, *Shutter Clack*, *Grunge Rumble*, and *Soft Swish* synchronized to your transition duration — zero external files needed.
-- **Shareable `.json` Presets:** Tiny 1 KB preset files with 10 curated starter themes built in.
-- **Zero Bloat:** Pure Rust core + C++17 libobs + Qt6 (`Core`/`Gui`/`Widgets` only — zero `Qt6Svg.dll`).
+- **14 Procedural Transition Styles:** *Ribbon Slash*, *Blast Doors*, *Kinetic Chevrons*, *Cyber Tear*, *Liquid Wave*, *Geometric Iris*, *Venetian Slats*, *Whip Pan + Blur*, *Pixel Mosaic*, *Grunge Matte*, *Shatter Glass*, *CRT Power Off*, *Ink Bloom*, and *Radial Radar*.
+- **True 3-Phase Timing (`In → Hold → Out`):** Up to **`3000 ms`** total duration with configurable **`0–1000 ms` Logo Hold / Hang Time** so emblems stay crystal-clear over the invisible cut.
+- **8 Stackable Visual FX Modifiers:** Combine **Glitch & Tear**, **VHS Distortion**, **Chromatic RGB Split**, **Grunge Grain & Vignette**, **Edge Glow / Cut Flash**, **Anamorphic Lens Flare**, **Tech Halftone Grid**, and **Ember Sparks** in one GPU pass.
+- **Animated Logo, Frames & Metallic Sheen:** PNG logo + tagline with 7 animations, 5 procedural **Emblem Frames** (*Minimal Line*, *Tech Brackets*, *Glow Halo*, *Pulse Ring*), and a diagonal **metallic light sheen** sweeping during the Hold plateau.
+- **Built-in Procedural SFX Synth (or Custom `.wav`):** 9 stereo effects (*Air Whoosh*, *Sub Impact*, *Cyber Zap*, *VHS Static*, *Shutter Clack*, *Grunge Rumble*, *Soft Swish*, *CRT Zap*, *Glass Shatter*) synced directly to `hold_start` / `cut_point` / `hold_end`.
+- **14 Curated Presets + Shareable `.json`:** Tiny 1 KB preset files, zero bloat (`Qt6::Core/Gui/Widgets` only — zero `Qt6Svg.dll`).
 
 ## Quick Start
 
-1. **Install:** Download **`obs-stinger-studio-1.0.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/obs-stinger-studio/releases), close OBS Studio, and run it *(or extract the portable zip to `C:\ProgramData\obs-studio\plugins\`)*.
+1. **Install:** Download **`obs-stinger-studio-1.1.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/obs-stinger-studio/releases), close OBS Studio, and run it *(or extract the portable zip to `C:\ProgramData\obs-studio\plugins\`)*.
 2. **Add a Transition:** In OBS Studio's **Scene Transitions** dock, click **`+`** → **`Stinger Studio`**.
 3. **Design It:** Click **`Open Stinger Studio Editor...`** in its Properties *(or open **`Tools → Stinger Studio`**)*.
 4. Pick a starter preset, tweak styles/FX/colors/logo/SFX with live 60 fps preview, and click **Apply to OBS**.
@@ -47,6 +47,10 @@ Traditional video stingers are bulky, locked to one resolution/FPS, and force yo
 | **Liquid Curtain** | Liquid Wave | Organic layered waves + soft swish |
 | **Hex Aperture** | Geometric Iris | Hexagonal iris pop + spinning emblem |
 | **Pixel Mosaic** | Pixel Mosaic | Retro block reveal + chromatic flash |
+| **Shatter Strike** | Shatter Glass | Voronoi glass fracture, flare, embers & shatter SFX |
+| **CRT Shutdown** | CRT Power Off | Phosphor collapse beam + flyback zap |
+| **Ink Bloom** | Ink Bloom | 6-seed organic splatter + 550 ms logo hang |
+| **Radar Lock** | Radial Radar | Tactical sweep wipe + HUD rings & tech brackets |
 
 ## Building from Source
 

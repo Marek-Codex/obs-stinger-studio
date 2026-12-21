@@ -10,7 +10,11 @@ extern "C" {
 
 typedef struct StingerFrameUniforms {
     float t_raw;
-    float t_eased;
+    float phase_in;
+    float phase_out;
+    float hold_start;
+    float hold_end;
+    float hold_progress;
     float cut_point;
     uint32_t style_id;
     float angle_rad;
@@ -25,6 +29,9 @@ typedef struct StingerFrameUniforms {
     float fx_chromatic;
     float fx_grunge;
     float fx_glow;
+    float fx_anamorphic;
+    float fx_halftone;
+    float fx_particles;
     float fx_env;
     float cut_flash;
     float brand_opacity;
@@ -33,6 +40,8 @@ typedef struct StingerFrameUniforms {
     float brand_offset_y;
     float brand_rotation_rad;
     float brand_glow;
+    float brand_sheen;
+    uint32_t brand_frame_id;
 } StingerFrameUniforms;
 
 void stinger_free_string(char *ptr);
@@ -43,7 +52,8 @@ char *stinger_presets_json(void);
 char *stinger_default_recipe_json(void);
 char *stinger_validate_recipe_json(const char *recipe_json);
 
-bool stinger_compute_uniforms(const char *recipe_json, float t, StingerFrameUniforms *out);
+bool stinger_compute_uniforms(const char *recipe_json, float t, uint32_t duration_ms,
+                              StingerFrameUniforms *out);
 void stinger_audio_mix_gains(const char *recipe_json, float t, float *out_a, float *out_b);
 
 float *stinger_synthesize_sfx_pcm(const char *recipe_json, uint32_t duration_ms,

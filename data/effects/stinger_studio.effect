@@ -1,41 +1,35 @@
-// OBS Stinger Studio — Single-Pass Real-Time GPU Procedural Stinger Shader
-// Compatible with libobs HLSL/effect parser (pure float math, no switch/uint bitwise ops).
+// OBS Stinger Studio v1.1.0 — Single-Pass Real-Time GPU Procedural Stinger Shader
+// 3-phase In -> Hold -> Out timing, 14 styles, 8 stackable FX, 2.5D bevel/shadow, brand frames & metallic sheen.
+// Compatible with libobs HLSL/effect parser (pure float math, no switch/uint bitwise ops, no negative pow).
 
 uniform float4x4 ViewProj;
 uniform texture2d tex_a;
 uniform texture2d tex_b;
 uniform texture2d tex_brand;
 
-uniform float t_raw;
-uniform float t_eased;
-uniform float cut_point;
-uniform float style_id;
-uniform float angle_rad;
-uniform float layers;
-uniform float softness;
-uniform float iris_sides;
+// Packed float4 uniforms to stay compact on constant registers:
+// timing_a  = (t_raw, phase_in, phase_out, cut_point)
+// timing_b  = (hold_start, hold_end, hold_progress, cut_flash)
+// shape_a   = (style_id, angle_rad, layers, softness)
+// shape_b   = (iris_sides, fx_env, viewport_w, viewport_h)
+// fx_a      = (fx_glitch, fx_vhs, fx_chromatic, fx_grunge)
+// fx_b      = (fx_glow, fx_anamorphic, fx_halftone, fx_particles)
+// brand_a   = (brand_enabled, brand_opacity, brand_scale, brand_rot)
+// brand_b   = (brand_offset_x, brand_offset_y, brand_aspect, brand_glow)
+// brand_c   = (brand_sheen, brand_frame_id, 0, 0)
+uniform float4 timing_a;
+uniform float4 timing_b;
+uniform float4 shape_a;
+uniform float4 shape_b;
+uniform float4 fx_a;
+uniform float4 fx_b;
+uniform float4 brand_a;
+uniform float4 brand_b;
+uniform float4 brand_c;
 
 uniform float4 col_primary;
 uniform float4 col_secondary;
 uniform float4 col_accent;
-
-uniform float fx_glitch;
-uniform float fx_vhs;
-uniform float fx_chromatic;
-uniform float fx_grunge;
-uniform float fx_glow;
-uniform float fx_env;
-uniform float cut_flash;
-
-uniform float brand_enabled;
-uniform float brand_opacity;
-uniform float brand_scale;
-uniform float2 brand_offset;
-uniform float brand_rot;
-uniform float brand_aspect;
-uniform float brand_glow;
-
-uniform float2 viewport_size;
 
 sampler_state textureSampler {
     Filter    = Linear;
@@ -102,145 +96,218 @@ float polygon_sdf(float2 p, float sides)
     return r * cos(d) / max(cos(half_s), 0.25);
 }
 
-float3 sample_scene(float2 uv, float show_b, float ca_off)
+float2 voronoi_glass(float2 p)
 {
-    float2 suv = saturate(uv);
-    if (show_b > 0.5) {
-        if (ca_off > 0.0004) {
-            float r = tex_b.Sample(textureSampler, saturate(suv + float2(ca_off, 0.0))).r;
-            float g = tex_b.Sample(textureSampler, suv).g;
-            float b = tex_b.Sample(textureSampler, saturate(suv - float2(ca_off, 0.0))).b;
-            return float3(r, g, b);
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float d1 = 9.0;
+    float d2 = 9.0;
+    float cell_h = 0.0;
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            float2 o = float2((float)ox, (float)oy);
+            float2 cell = i + o;
+            float jx = hash2(cell) * 0.78 + 0.11;
+            float jy = hash2(cell + float2(17.3, 31.7)) * 0.78 + 0.11;
+            float2 diff = o + float2(jx, jy) - f;
+            float d = length(diff);
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+                cell_h = hash2(cell + float2(5.1, 9.7));
+            } else if (d < d2) {
+                d2 = d;
+            }
         }
-        return tex_b.Sample(textureSampler, suv).rgb;
-    } else {
-        if (ca_off > 0.0004) {
-            float r = tex_a.Sample(textureSampler, saturate(suv + float2(ca_off, 0.0))).r;
-            float g = tex_a.Sample(textureSampler, suv).g;
-            float b = tex_a.Sample(textureSampler, saturate(suv - float2(ca_off, 0.0))).b;
-            return float3(r, g, b);
-        }
-        return tex_a.Sample(textureSampler, suv).rgb;
     }
+    return float2(cell_h, max(d2 - d1, 0.0));
 }
 
-float3 eval_style(float2 uv, float aspect)
+float3 sample_scene_raw(float2 uv, float show_b)
 {
+    float2 suv = saturate(uv);
+    if (show_b > 0.5)
+        return tex_b.Sample(textureSampler, suv).rgb;
+    return tex_a.Sample(textureSampler, suv).rgb;
+}
+
+float3 sample_scene(float2 uv, float show_b, float ca_off, float whip_blur)
+{
+    float2 suv = saturate(uv);
+    if (whip_blur > 0.002) {
+        float3 s0 = sample_scene_raw(suv - float2(whip_blur, 0.0), show_b);
+        float3 s1 = sample_scene_raw(suv - float2(whip_blur * 0.5, 0.0), show_b);
+        float3 s2 = sample_scene_raw(suv, show_b);
+        float3 s3 = sample_scene_raw(suv + float2(whip_blur * 0.5, 0.0), show_b);
+        float3 s4 = sample_scene_raw(suv + float2(whip_blur, 0.0), show_b);
+        return (s0 + s1 + s2 + s3 + s4) * 0.2;
+    }
+    if (ca_off > 0.0004) {
+        float r = sample_scene_raw(suv + float2(ca_off, 0.0), show_b).r;
+        float g = sample_scene_raw(suv, show_b).g;
+        float b = sample_scene_raw(suv - float2(ca_off, 0.0), show_b).b;
+        return float3(r, g, b);
+    }
+    return sample_scene_raw(suv, show_b);
+}
+
+// Returns (cover, layer_idx, edge_glow, drop_shadow)
+float4 eval_style(float2 uv, float aspect)
+{
+    float t_raw = timing_a.x;
+    float phase_in = timing_a.y;
+    float phase_out = timing_a.z;
+    float cp = max(timing_a.w, 0.05);
+    float hold_start = timing_b.x;
+    float hold_end = timing_b.y;
+    float hold_progress = timing_b.z;
+    float cut_flash = timing_b.w;
+
+    float style_id = shape_a.x;
+    float angle_rad = shape_a.y;
+    float n_layers = clamp(shape_a.z, 1.0, 5.0);
+    float soft = 0.012 + shape_a.w * 0.17;
+    float iris_sides = shape_b.x;
+    float amt = shape_b.y;
+
     float ca = cos(angle_rad);
     float sa = sin(angle_rad);
     float2 c = uv - float2(0.5, 0.5);
     float rot_p = c.x * ca + c.y * sa + 0.5;
-    float soft = 0.015 + softness * 0.18;
-    float n_layers = clamp(layers, 1.0, 5.0);
-    float cp = max(cut_point, 0.05);
-    float phase_in = saturate(t_raw / cp);
-    float phase_out = saturate((t_raw - cp) / max(1.0 - cp, 0.05));
-    float is_in = (t_raw <= cp) ? 1.0 : 0.0;
+    float is_in = (t_raw < hold_start) ? 1.0 : 0.0;
+    float is_hold = (t_raw >= hold_start && t_raw <= hold_end) ? 1.0 : 0.0;
 
     float cover = 0.0;
     float layer_idx = 0.0;
     float edge = 0.0;
+    float shadow = 0.0;
 
     if (style_id < 0.5) {
         // 0: Ribbon Slash
-        for (int li = 0; li < 5; li++) {
-            float lif = (float)li;
-            if (lif < n_layers) {
-                float lf = lif / n_layers;
-                float stagger = lf * 0.24;
-                float denom_in = max(1.0 - stagger * 0.5, 0.25);
-                float denom_out = max(1.0 - stagger * 0.4, 0.25);
-                float head = (is_in > 0.5)
-                    ? (clamp((phase_in - stagger) / denom_in, 0.0, 1.25) * 1.45 - 0.22)
-                    : 1.28;
-                float tail = (is_in > 0.5)
-                    ? -0.35
-                    : (clamp((phase_out - stagger * 0.8) / denom_out, 0.0, 1.25) * 1.55 - 0.22);
-                float m = smoothstep(tail - soft, tail + soft, rot_p)
-                        * (1.0 - smoothstep(head - soft, head + soft, rot_p));
-                if (m > cover) {
-                    cover = m;
-                    layer_idx = lf;
+        if (is_hold > 0.5) {
+            cover = 1.0;
+            layer_idx = clamp(frac(rot_p * n_layers) * 0.65, 0.0, 0.85);
+            edge = (gauss(rot_p - 0.03, 0.06) + gauss(rot_p - 0.97, 0.06)) * 0.5;
+        } else {
+            for (int li = 0; li < 5; li++) {
+                float lif = (float)li;
+                if (lif < n_layers) {
+                    float lf = lif / n_layers;
+                    float stagger = lf * 0.22;
+                    float denom_in = max(1.0 - stagger * 0.5, 0.25);
+                    float denom_out = max(1.0 - stagger * 0.4, 0.25);
+                    float head = (is_in > 0.5)
+                        ? (clamp((phase_in - stagger) / denom_in, 0.0, 1.35) * 1.48 - 0.22)
+                        : 1.35;
+                    float tail = (is_in > 0.5)
+                        ? -0.38
+                        : (clamp((phase_out - stagger * 0.8) / denom_out, 0.0, 1.35) * 1.56 - 0.22);
+                    float m = smoothstep(tail - soft, tail + soft, rot_p)
+                            * (1.0 - smoothstep(head - soft, head + soft, rot_p));
+                    if (m > cover) {
+                        cover = m;
+                        layer_idx = lf * 0.85 + 0.1 * smoothstep(head - 0.10, head, rot_p);
+                    }
+                    float ew = 0.022 + soft * 0.35;
+                    edge = max(edge, (gauss(rot_p - head, ew) + gauss(rot_p - tail, ew)) * max(amt, 0.2));
+                    shadow = max(shadow, (gauss(rot_p - (head + 0.035), 0.045) + gauss(rot_p - (tail - 0.035), 0.045)) * (1.0 - m));
                 }
-                float ew = 0.025 + soft * 0.4;
-                edge = max(edge, (gauss(rot_p - head, ew) + gauss(rot_p - tail, ew)) * max(fx_env, 0.2));
             }
         }
     } else if (style_id < 1.5) {
         // 1: Blast Doors
         float dist = abs(c.x) * 2.0;
-        float thresh = 1.0 - fx_env * 1.08;
-        cover = smoothstep(thresh - soft, thresh + soft, dist);
-        layer_idx = (dist > thresh + 0.14) ? 0.0 : 0.65;
-        edge = gauss(dist - thresh, 0.03 + soft * 0.35) * min(fx_env * 1.1, 1.0);
+        float thresh = 1.0 - amt * 1.12;
+        cover = (is_hold > 0.5) ? 1.0 : smoothstep(thresh - soft, thresh + soft, dist);
+        layer_idx = (dist > thresh + 0.16) ? 0.08 : (0.72 * (1.0 - abs(c.y) * 0.4));
+        edge = (is_hold > 0.5)
+            ? (gauss(abs(c.x), 0.008) * 0.9)
+            : (gauss(dist - thresh, 0.026 + soft * 0.3) * min(amt, 1.0));
+        shadow = gauss(dist - (thresh - 0.04), 0.055) * (1.0 - cover);
     } else if (style_id < 2.5) {
         // 2: Kinetic Chevrons
         float chev = rot_p + abs(c.y) * 0.65;
-        for (int li = 0; li < 5; li++) {
-            float lif = (float)li;
-            if (lif < n_layers) {
-                float lf = lif / n_layers;
-                float stagger = lf * 0.22;
-                float head = (is_in > 0.5)
-                    ? (clamp((phase_in - stagger) / 0.80, 0.0, 1.3) * 1.65 - 0.18)
-                    : 1.65;
-                float tail = (is_in > 0.5)
-                    ? -0.25
-                    : (clamp((phase_out - stagger * 0.7) / 0.80, 0.0, 1.3) * 1.75 - 0.18);
-                float m = smoothstep(tail - soft, tail + soft, chev)
-                        * (1.0 - smoothstep(head - soft, head + soft, chev));
-                if (m > cover) {
-                    cover = m;
-                    layer_idx = lf;
+        if (is_hold > 0.5) {
+            cover = 1.0;
+            layer_idx = frac(chev * n_layers * 0.8) * 0.6;
+            edge = gauss(abs(c.y) - 0.46, 0.05) * 0.5;
+        } else {
+            for (int li = 0; li < 5; li++) {
+                float lif = (float)li;
+                if (lif < n_layers) {
+                    float lf = lif / n_layers;
+                    float stagger = lf * 0.20;
+                    float head = (is_in > 0.5)
+                        ? (clamp((phase_in - stagger) / 0.80, 0.0, 1.35) * 1.68 - 0.18)
+                        : 1.70;
+                    float tail = (is_in > 0.5)
+                        ? -0.25
+                        : (clamp((phase_out - stagger * 0.7) / 0.80, 0.0, 1.35) * 1.78 - 0.18);
+                    float m = smoothstep(tail - soft, tail + soft, chev)
+                            * (1.0 - smoothstep(head - soft, head + soft, chev));
+                    if (m > cover) {
+                        cover = m;
+                        layer_idx = lf;
+                    }
+                    edge = max(edge, (gauss(chev - head, 0.030) + gauss(chev - tail, 0.030)) * max(amt, 0.15));
+                    shadow = max(shadow, gauss(chev - (head + 0.03), 0.045) * (1.0 - m));
                 }
-                edge = max(edge, (gauss(chev - head, 0.032) + gauss(chev - tail, 0.032)) * max(fx_env, 0.15));
             }
         }
     } else if (style_id < 3.5) {
         // 3: Cyber Tear
         float band = floor(uv.y * (10.0 + n_layers * 4.0));
         float j = hash2(float2(band, floor(t_raw * 18.0))) - 0.5;
-        float thresh = 1.0 - fx_env * 1.35 + j * 0.55;
-        float ax = abs(c.x) * 2.0 + 0.05;
-        cover = max(smoothstep(thresh - soft * 0.4, thresh + soft * 0.4, ax),
-                    smoothstep(0.62, 0.94, fx_env));
+        float thresh = 1.0 - amt * 1.38 + j * 0.55;
+        cover = (is_hold > 0.5)
+            ? 1.0
+            : max(smoothstep(thresh - soft * 0.4, thresh + soft * 0.4, abs(c.x) * 2.0 + 0.05),
+                  smoothstep(0.72, 0.96, amt));
         layer_idx = hash2(float2(band, 3.7));
-        edge = gauss(abs(c.x) * 2.0 - thresh, 0.04) * fx_env;
+        edge = gauss(abs(c.x) * 2.0 - thresh, 0.04) * amt;
     } else if (style_id < 4.5) {
         // 4: Liquid Wave
-        float wave = sin(uv.y * (6.0 + n_layers * 1.5) + t_raw * 5.0) * 0.08
-                   + cos(uv.y * 13.0 - t_raw * 3.5) * 0.035;
-        float p = rot_p + wave;
-        float head = (is_in > 0.5) ? (phase_in * 1.38 - 0.18) : 1.38;
-        float tail = (is_in > 0.5) ? -0.25 : (phase_out * 1.45 - 0.18);
-        cover = smoothstep(tail - soft, tail + soft, p)
-              * (1.0 - smoothstep(head - soft, head + soft, p));
-        layer_idx = smoothstep(0.0, 0.35, min(p - tail, head - p));
-        float ew = 0.03 + soft * 0.4;
-        edge = (gauss(p - head, ew) + gauss(p - tail, ew)) * max(fx_env, 0.2);
+        if (is_hold > 0.5) {
+            cover = 1.0;
+            layer_idx = 0.25 + (sin(uv.x * 5.0 + uv.y * 3.0 + hold_progress * 3.14159265) * 0.5 + 0.5) * 0.45;
+            edge = gauss(abs(uv.y - 0.5) - 0.45, 0.05) * 0.4;
+        } else {
+            float wave = sin(uv.y * (6.0 + n_layers * 1.5) + t_raw * 5.0) * 0.08
+                       + cos(uv.y * 13.0 - t_raw * 3.5) * 0.035;
+            float p = rot_p + wave;
+            float head = (is_in > 0.5) ? (phase_in * 1.42 - 0.18) : 1.45;
+            float tail = (is_in > 0.5) ? -0.25 : (phase_out * 1.48 - 0.18);
+            cover = smoothstep(tail - soft, tail + soft, p)
+                  * (1.0 - smoothstep(head - soft, head + soft, p));
+            layer_idx = smoothstep(0.0, 0.35, min(p - tail, head - p));
+            float ew = 0.028 + soft * 0.35;
+            edge = (gauss(p - head, ew) + gauss(p - tail, ew)) * max(amt, 0.2);
+            shadow = gauss(p - (head + 0.035), 0.055) * (1.0 - cover);
+        }
     } else if (style_id < 5.5) {
         // 5: Geometric Iris
         float d = polygon_sdf(float2(c.x * aspect, c.y), iris_sides);
-        float max_r = length(float2(0.5 * aspect, 0.5)) + 0.15;
-        float r_open = (1.0 - fx_env) * max_r;
-        cover = smoothstep(r_open - soft, r_open + soft, d);
-        layer_idx = (d > r_open + 0.12) ? 0.0 : 0.65;
-        edge = gauss(d - r_open, 0.03 + soft * 0.3) * fx_env;
+        float max_r = length(float2(0.5 * aspect, 0.5)) + 0.16;
+        float r_open = (1.0 - amt) * max_r;
+        cover = (is_hold > 0.5) ? 1.0 : smoothstep(r_open - soft, r_open + soft, d);
+        layer_idx = (d > r_open + 0.14) ? 0.12 : 0.72;
+        edge = (is_hold > 0.5) ? (gauss(d - 0.28, 0.015) * 0.55) : (gauss(d - r_open, 0.028 + soft * 0.3) * amt);
+        shadow = gauss(d - (r_open - 0.035), 0.05) * (1.0 - cover);
     } else if (style_id < 6.5) {
         // 6: Venetian Slats
         float slats = 4.0 + n_layers * 2.0;
         float local_y = frac(uv.y * slats);
-        float slat_fill = fx_env * 1.08;
+        float slat_fill = amt * 1.12;
         float d = abs(local_y - 0.5) * 2.0;
-        cover = 1.0 - smoothstep(slat_fill - soft * 0.5, slat_fill + soft * 0.5, d);
+        cover = (is_hold > 0.5) ? 1.0 : (1.0 - smoothstep(slat_fill - soft * 0.5, slat_fill + soft * 0.5, d));
         float fl = floor(uv.y * slats);
-        layer_idx = (fl - 3.0 * floor(fl / 3.0)) * 0.35;
-        edge = gauss(d - slat_fill, 0.08) * fx_env;
+        layer_idx = (fl - 3.0 * floor(fl / 3.0)) * 0.32;
+        edge = gauss(d - slat_fill, 0.08) * amt;
     } else if (style_id < 7.5) {
-        // 7: Whip Pan + Flash Curtain
-        cover = smoothstep(0.18, 0.90, fx_env);
+        // 7: Whip Pan + Directional Blur
+        cover = (is_hold > 0.5) ? 1.0 : smoothstep(0.22, 0.92, amt);
         layer_idx = saturate(uv.x * 0.6 + uv.y * 0.4) * 0.65;
-        edge = gauss(t_raw - cp, 0.16);
+        edge = gauss(t_raw - cp, 0.18);
     } else if (style_id < 8.5) {
         // 8: Pixel Mosaic
         float cols = 16.0 + n_layers * 4.0;
@@ -249,31 +316,153 @@ float3 eval_style(float2 uv, float aspect)
         float cell_y = floor(uv.y * rows) / rows;
         float n = hash2(float2(cell_x * 17.0, cell_y * 31.0));
         float thresh = n * 0.72 + cell_x * 0.28;
-        cover = smoothstep(thresh - 0.06, thresh + 0.06, fx_env * 1.25);
+        cover = (is_hold > 0.5) ? 1.0 : smoothstep(thresh - 0.05, thresh + 0.05, amt * 1.28);
         layer_idx = n;
-        edge = gauss(fx_env * 1.25 - thresh, 0.08) * fx_env * 0.85;
-    } else {
+        edge = gauss(amt * 1.28 - thresh, 0.07) * amt * 0.85;
+    } else if (style_id < 9.5) {
         // 9: Grunge Matte
         float n = fbm3(uv * 4.8 + float2(1.3, 2.7));
         float vig = saturate((c.x * c.x + c.y * c.y) * 1.8);
         float val = n * 0.68 + vig * 0.32;
-        float thresh = 1.0 - fx_env * 1.45;
-        cover = max(smoothstep(thresh - soft, thresh + soft, val),
-                    smoothstep(0.75, 0.98, fx_env));
+        float thresh = 1.0 - amt * 1.48;
+        cover = (is_hold > 0.5)
+            ? 1.0
+            : max(smoothstep(thresh - soft, thresh + soft, val), smoothstep(0.80, 0.98, amt));
         layer_idx = n;
-        edge = gauss(val - thresh, 0.08) * fx_env * 0.7;
+        edge = gauss(val - thresh, 0.08) * amt * 0.7;
+    } else if (style_id < 10.5) {
+        // 10: Shatter Glass (Voronoi cellular burst)
+        float scale = 3.2 + n_layers * 0.9;
+        float2 vg = voronoi_glass(float2(uv.x * scale * aspect, uv.y * scale));
+        float dist = length(float2(c.x * aspect, c.y));
+        float thresh = vg.x * 0.55 + (1.0 - min(dist * 0.65, 1.0)) * 0.45;
+        cover = (is_hold > 0.5) ? 1.0 : smoothstep(thresh - 0.06, thresh + 0.06, amt * 1.32);
+        layer_idx = vg.x * 0.9;
+        float crack = gauss(vg.y, 0.032) * ((is_hold > 0.5) ? 0.7 : amt);
+        edge = max(crack, gauss(amt * 1.32 - thresh, 0.07) * amt * 0.9);
+        shadow = gauss(vg.y - 0.04, 0.03) * 0.45 * cover;
+    } else if (style_id < 11.5) {
+        // 11: CRT Power Off
+        float beam_h = max(1.0 - amt * 0.985, 0.008);
+        float inside = abs(c.y) * 2.0;
+        cover = (is_hold > 0.5) ? 1.0 : smoothstep(beam_h - 0.025, beam_h + 0.025, inside);
+        layer_idx = 0.25 * gauss(c.y, 0.05);
+        float h_beam = gauss(c.y, 0.012 + (1.0 - amt) * 0.02) * amt;
+        float dot_f = gauss(c.x * aspect, 0.09) * gauss(c.y, 0.04) * cut_flash;
+        edge = min(h_beam * 0.95 + dot_f * 1.4, 1.0);
+    } else if (style_id < 12.5) {
+        // 12: Ink Bloom (6-seed organic splatter)
+        float noise = fbm3(uv * 6.5 + float2(4.1, 2.3)) * 0.32;
+        float blob = 0.0;
+        float d0 = length(float2((uv.x - 0.28) * aspect, uv.y - 0.36));
+        blob = max(blob, 1.0 - smoothstep(clamp(amt, 0.0, 1.0) * 1.15 + noise * amt - soft, clamp(amt, 0.0, 1.0) * 1.15 + noise * amt + soft, d0));
+        float d1 = length(float2((uv.x - 0.72) * aspect, uv.y - 0.42));
+        float r1 = clamp((amt - 0.08) / 0.92, 0.0, 1.0) * 1.15 + noise * amt;
+        blob = max(blob, 1.0 - smoothstep(r1 - soft, r1 + soft, d1));
+        float d2 = length(float2((uv.x - 0.50) * aspect, uv.y - 0.66));
+        float r2 = clamp((amt - 0.04) / 0.96, 0.0, 1.0) * 1.15 + noise * amt;
+        blob = max(blob, 1.0 - smoothstep(r2 - soft, r2 + soft, d2));
+        float d3 = length(float2((uv.x - 0.22) * aspect, uv.y - 0.72));
+        float r3 = clamp((amt - 0.14) / 0.86, 0.0, 1.0) * 1.15 + noise * amt;
+        blob = max(blob, 1.0 - smoothstep(r3 - soft, r3 + soft, d3));
+        float d4 = length(float2((uv.x - 0.78) * aspect, uv.y - 0.70));
+        float r4 = clamp((amt - 0.12) / 0.88, 0.0, 1.0) * 1.15 + noise * amt;
+        blob = max(blob, 1.0 - smoothstep(r4 - soft, r4 + soft, d4));
+        float d5 = length(float2((uv.x - 0.50) * aspect, uv.y - 0.32));
+        float r5 = clamp((amt - 0.02) / 0.98, 0.0, 1.0) * 1.15 + noise * amt;
+        blob = max(blob, 1.0 - smoothstep(r5 - soft, r5 + soft, d5));
+        cover = (is_hold > 0.5) ? 1.0 : blob;
+        layer_idx = clamp(noise * 2.5, 0.0, 1.0);
+        edge = gauss(blob - 0.5, 0.18) * amt * 0.85;
+    } else {
+        // 13: Radial Radar
+        float two_pi = 6.2831853;
+        float pi = 3.14159265;
+        float ang = frac((atan2(c.y, c.x * aspect) + pi) / two_pi + angle_rad / two_pi);
+        cover = (is_hold > 0.5) ? 1.0 : smoothstep(amt - soft * 0.6, amt + soft * 0.6, 1.0 - ang);
+        float r = length(float2(c.x * aspect, c.y));
+        float rings = gauss(abs(frac(r * 4.0) - 0.5), 0.03) * 0.55;
+        float lead = gauss(ang - (1.0 - amt), 0.025) * ((is_hold > 0.5) ? 0.0 : 1.0);
+        layer_idx = 0.25 + rings * 0.55;
+        edge = min(lead + rings * amt * 0.7, 1.0);
     }
 
-    return float3(saturate(cover), saturate(layer_idx), saturate(edge));
+    return float4(saturate(cover), saturate(layer_idx), saturate(edge), saturate(shadow));
+}
+
+float eval_brand_frame(float2 uv, float aspect)
+{
+    float frame_id = brand_c.y;
+    float brand_opacity = brand_a.y;
+    if (frame_id < 0.5 || brand_opacity <= 0.01)
+        return 0.0;
+    float brand_scale = brand_a.z;
+    float2 offset = brand_b.xy;
+    float hold_progress = timing_b.z;
+
+    float2 d = float2((uv.x - (0.5 + offset.x)) * aspect, uv.y - (0.5 + offset.y));
+    float r = length(d);
+    float half_s = max(brand_scale * 0.56, 0.08);
+    float hw = half_s * 1.18;
+    float hh = half_s * 0.92;
+    float f = 0.0;
+
+    if (frame_id < 1.5) {
+        // Minimal underline
+        f = gauss(d.y - hh * 0.85, 0.005) * (1.0 - smoothstep(hw * 0.75, hw * 0.82, abs(d.x)));
+    } else if (frame_id < 2.5) {
+        // Tech corner brackets
+        float ax = abs(d.x);
+        float ay = abs(d.y);
+        float in_x = (ax < hw + 0.015 && ax > hw - 0.075) ? 1.0 : 0.0;
+        float in_y = (ay < hh + 0.015 && ay > hh - 0.075) ? 1.0 : 0.0;
+        f = max(gauss(ay - hh, 0.005) * in_x, gauss(ax - hw, 0.005) * in_y);
+    } else if (frame_id < 3.5) {
+        // Glow halo
+        f = gauss(r, half_s * 1.15) * 0.52;
+    } else {
+        // Expanding pulse ring
+        float ring_r = half_s * (0.95 + hold_progress * 0.35);
+        f = gauss(r - ring_r, 0.008) * (1.0 - hold_progress * 0.45);
+    }
+    return saturate(f * brand_opacity);
 }
 
 float4 PSStinger(VertData v_in) : TARGET
 {
     float2 uv = v_in.uv;
-    float aspect = viewport_size.x / max(viewport_size.y, 1.0);
-    float show_b = (t_raw >= cut_point) ? 1.0 : 0.0;
+    float t_raw = timing_a.x;
+    float cp = timing_a.w;
+    float hold_progress = timing_b.z;
+    float cut_flash = timing_b.w;
 
-    // Glitch block tear + VHS wobble UV distortion on underlying scene.
+    float style_id = shape_a.x;
+    float fx_env = shape_b.y;
+    float vp_w = max(shape_b.z, 1.0);
+    float vp_h = max(shape_b.w, 1.0);
+    float aspect = vp_w / vp_h;
+
+    float fx_glitch = fx_a.x;
+    float fx_vhs = fx_a.y;
+    float fx_chromatic = fx_a.z;
+    float fx_grunge = fx_a.w;
+    float fx_glow = fx_b.x;
+    float fx_anamorphic = fx_b.y;
+    float fx_halftone = fx_b.z;
+    float fx_particles = fx_b.w;
+
+    float brand_enabled = brand_a.x;
+    float brand_opacity = brand_a.y;
+    float brand_scale = brand_a.z;
+    float brand_rot = brand_a.w;
+    float2 brand_offset = brand_b.xy;
+    float brand_aspect = brand_b.z;
+    float brand_glow = brand_b.w;
+    float brand_sheen = brand_c.x;
+
+    float show_b = (t_raw >= cp) ? 1.0 : 0.0;
+
+    // Glitch tear + VHS wobble UV distortion on scene
     float band_idx = floor(uv.y * 22.0);
     float glitch_row = hash2(float2(band_idx, floor(t_raw * 28.0)));
     float row_tear = (glitch_row > 0.72) ? ((glitch_row - 0.86) * 0.28 * fx_glitch * fx_env) : 0.0;
@@ -283,16 +472,28 @@ float4 PSStinger(VertData v_in) : TARGET
     float2 suv = float2(saturate(uv.x + row_tear + vhs_wobble), uv.y);
 
     float ca_off = 0.018 * fx_chromatic * fx_env;
-    float3 col = sample_scene(suv, show_b, ca_off);
+    float whip_blur = (style_id > 6.5 && style_id < 7.5) ? (0.045 * fx_env) : 0.0;
+    float3 col = sample_scene(suv, show_b, ca_off, whip_blur);
 
-    // Procedural stinger cover layers.
-    float3 st = eval_style(uv, aspect);
+    float4 st = eval_style(uv, aspect);
     float cover = st.x;
     float layer_idx = st.y;
     float edge_glow = st.z;
+    float drop_shadow = st.w;
+
+    // 2.5D cast drop shadow on underlying scene
+    if (drop_shadow > 0.01 && cover < 0.99) {
+        col *= max(1.0 - drop_shadow * 0.55, 0.2);
+    }
 
     if (cover > 0.001) {
         float3 layer_col = lerp(col_primary.rgb, col_secondary.rgb, layer_idx * 0.85);
+        if (fx_halftone > 0.01) {
+            float gx = abs(frac(uv.x * 48.0 * aspect) - 0.5);
+            float gy = abs(frac(uv.y * 48.0) - 0.5);
+            float dot_m = 1.0 - smoothstep(0.18, 0.30, length(float2(gx, gy)));
+            layer_col += col_accent.rgb * (dot_m * fx_halftone * 0.14);
+        }
         if (fx_grunge > 0.01) {
             float g = fbm3(uv * 9.0 + float2(3.1, 1.9));
             float grain = (hash2(float2(uv.x * 320.0 + t_raw * 60.0, uv.y * 180.0)) - 0.5) * 0.18;
@@ -305,26 +506,49 @@ float4 PSStinger(VertData v_in) : TARGET
         col = lerp(col, layer_col, cover);
     }
 
-    // Accent edge bloom + peak cut flash.
     if (edge_glow > 0.002 && fx_glow > 0.002) {
-        col += col_accent.rgb * (edge_glow * fx_glow * 0.85);
+        col += col_accent.rgb * (edge_glow * fx_glow * 0.88);
     }
     if (cut_flash > 0.005 && fx_glow > 0.05) {
         col += col_accent.rgb * (cut_flash * fx_glow * 0.22);
     }
 
-    // VHS scanlines + tracking bar static snow.
+    // Horizontal anamorphic lens flare
+    if (fx_anamorphic > 0.01) {
+        float fy = gauss(uv.y - 0.5, 0.022 + fx_anamorphic * 0.028) * fx_anamorphic * (cut_flash * 0.8 + fx_env * 0.35);
+        float fx = gauss(uv.x - 0.5, 0.36);
+        col += lerp(col_accent.rgb, float3(1.0, 1.0, 1.0), 0.45) * (fy * fx * 0.85);
+    }
+
+    // Drifting glowing embers/sparks
+    if (fx_particles > 0.01 && fx_env > 0.05) {
+        float2 p_grid = float2(uv.x * 26.0 + t_raw * 4.5, uv.y * 15.0 + t_raw * 2.2);
+        float2 cell = floor(p_grid);
+        float ph = hash2(cell);
+        if (ph > 0.80) {
+            float2 fp = frac(p_grid) - float2(0.3 + 0.4 * hash2(float2(cell.y, 7.1)), 0.3 + 0.4 * hash2(float2(cell.x, 3.3)));
+            float spark = gauss(dot(fp, fp), 0.055);
+            col += col_accent.rgb * (spark * fx_particles * fx_env * 1.15);
+        }
+    }
+
+    // VHS scanlines & tracking snow
     if (fx_vhs > 0.01 && fx_env > 0.01) {
-        float py = floor(uv.y * viewport_size.y);
+        float py = floor(uv.y * vp_h);
         float odd = py - 2.0 * floor(py * 0.5);
-        float scan = 1.0 - (0.22 * fx_vhs * fx_env * (1.0 - odd));
-        col *= scan;
+        col *= 1.0 - (0.22 * fx_vhs * fx_env * (1.0 - odd));
         float bar = gauss(uv.y - vhs_bar_y, 0.032);
         float snow = hash2(float2(uv.x * 400.0 + t_raw * 173.0, uv.y * 240.0 + t_raw * 91.0));
         col += float3(0.85, 0.90, 1.0) * ((bar * snow * 0.55 + snow * 0.07) * fx_vhs * fx_env);
     }
 
-    // Centered animated logo / tagline overlay.
+    // Procedural brand emblem frame
+    float frame_glow = eval_brand_frame(uv, aspect);
+    if (frame_glow > 0.004) {
+        col += col_accent.rgb * (frame_glow * (0.65 + brand_glow * 0.45));
+    }
+
+    // Centered animated logo/tagline with metallic sheen sweep during Hold
     if (brand_enabled > 0.5 && brand_opacity > 0.01) {
         float half_h = max(brand_scale * 0.5, 0.02);
         float half_w = half_h * max(brand_aspect, 0.1) / max(aspect, 0.1);
@@ -337,7 +561,9 @@ float4 PSStinger(VertData v_in) : TARGET
             float4 btex = tex_brand.Sample(textureSampler, buv);
             float ba = btex.a * brand_opacity;
             if (ba > 0.004) {
-                float3 bcol = btex.rgb + col_accent.rgb * (brand_glow * 0.14 * ba);
+                float sheen_pos = hold_progress * 2.2 - 0.6;
+                float sheen = gauss((buv.x + buv.y * 0.45) - sheen_pos, 0.14) * brand_sheen * 0.55;
+                float3 bcol = btex.rgb + col_accent.rgb * (brand_glow * 0.16 * ba) + float3(1.0, 1.0, 1.0) * sheen;
                 col = lerp(col, bcol, ba);
             }
         }

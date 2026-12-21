@@ -16,10 +16,14 @@ pub enum TransitionStyle {
     WhipPan = 7,
     PixelMosaic = 8,
     GrungeMatte = 9,
+    ShatterGlass = 10,
+    CrtPowerOff = 11,
+    InkBloom = 12,
+    RadialRadar = 13,
 }
 
 impl TransitionStyle {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::RibbonSlash,
         Self::BlastDoors,
         Self::KineticChevrons,
@@ -30,6 +34,10 @@ impl TransitionStyle {
         Self::WhipPan,
         Self::PixelMosaic,
         Self::GrungeMatte,
+        Self::ShatterGlass,
+        Self::CrtPowerOff,
+        Self::InkBloom,
+        Self::RadialRadar,
     ];
 
     pub fn id(self) -> u32 {
@@ -48,6 +56,10 @@ impl TransitionStyle {
             Self::WhipPan => "Whip Pan",
             Self::PixelMosaic => "Pixel Mosaic",
             Self::GrungeMatte => "Grunge Matte",
+            Self::ShatterGlass => "Shatter Glass",
+            Self::CrtPowerOff => "CRT Power Off",
+            Self::InkBloom => "Ink Bloom",
+            Self::RadialRadar => "Radial Radar",
         }
     }
 
@@ -88,6 +100,23 @@ pub enum LogoAnim {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum BrandFrame {
+    #[default]
+    None = 0,
+    MinimalLine = 1,
+    TechBrackets = 2,
+    GlowHalo = 3,
+    PulseRing = 4,
+}
+
+impl BrandFrame {
+    pub fn id(self) -> u32 {
+        self as u32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum SfxKind {
     None = 0,
     #[default]
@@ -98,11 +127,13 @@ pub enum SfxKind {
     ShutterClack = 5,
     GrungeRumble = 6,
     SoftSwish = 7,
-    CustomWav = 8,
+    CrtZap = 8,
+    GlassShatter = 9,
+    CustomWav = 10,
 }
 
 impl SfxKind {
-    pub const SYNTH_KINDS: [Self; 7] = [
+    pub const SYNTH_KINDS: [Self; 9] = [
         Self::AirWhoosh,
         Self::SubImpact,
         Self::CyberZap,
@@ -110,6 +141,8 @@ impl SfxKind {
         Self::ShutterClack,
         Self::GrungeRumble,
         Self::SoftSwish,
+        Self::CrtZap,
+        Self::GlassShatter,
     ];
 }
 
@@ -136,15 +169,21 @@ pub struct StingerRecipe {
     pub softness: f32,
     pub cut_point: f32,
     pub iris_sides: u32,
+    pub hold_ms: u32,
     pub fx_glitch: f32,
     pub fx_vhs: f32,
     pub fx_chromatic: f32,
     pub fx_grunge: f32,
     pub fx_glow: f32,
+    pub fx_anamorphic: f32,
+    pub fx_halftone: f32,
+    pub fx_particles: f32,
     pub logo_path: String,
     pub logo_scale: f32,
     pub logo_anim: LogoAnim,
     pub logo_glow: f32,
+    pub logo_sheen: f32,
+    pub brand_frame: BrandFrame,
     pub tagline: String,
     pub sfx_kind: SfxKind,
     pub sfx_custom_wav_path: String,
@@ -157,7 +196,7 @@ pub struct StingerRecipe {
 impl Default for StingerRecipe {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             style: TransitionStyle::RibbonSlash,
             easing: EasingCurve::SnappyExpo,
             primary_color: "#0B0C0E".to_string(),
@@ -168,22 +207,28 @@ impl Default for StingerRecipe {
             softness: 0.08,
             cut_point: 0.50,
             iris_sides: 6,
+            hold_ms: 350,
             fx_glitch: 0.0,
             fx_vhs: 0.0,
-            fx_chromatic: 0.15,
-            fx_grunge: 0.12,
-            fx_glow: 0.65,
+            fx_chromatic: 0.16,
+            fx_grunge: 0.14,
+            fx_glow: 0.72,
+            fx_anamorphic: 0.30,
+            fx_halftone: 0.12,
+            fx_particles: 0.28,
             logo_path: String::new(),
-            logo_scale: 0.42,
+            logo_scale: 0.44,
             logo_anim: LogoAnim::Pop,
-            logo_glow: 0.55,
+            logo_glow: 0.60,
+            logo_sheen: 0.65,
+            brand_frame: BrandFrame::None,
             tagline: String::new(),
             sfx_kind: SfxKind::AirWhoosh,
             sfx_custom_wav_path: String::new(),
             sfx_volume_db: -6.0,
             sfx_pitch: 1.0,
             audio_fade_mode: AudioFadeMode::Crossfade,
-            recommended_duration_ms: 850,
+            recommended_duration_ms: 1400,
         }
     }
 }
@@ -230,7 +275,7 @@ fn sanitize_iris_sides(sides: u32) -> u32 {
 impl StingerRecipe {
     pub fn sanitized(&self) -> Self {
         let mut r = self.clone();
-        r.schema_version = 1;
+        r.schema_version = 2;
         r.primary_color = normalize_hex_color(&r.primary_color, "#0B0C0E");
         r.secondary_color = normalize_hex_color(&r.secondary_color, "#17181C");
         r.accent_color = normalize_hex_color(&r.accent_color, "#3CA0FF");
@@ -247,17 +292,22 @@ impl StingerRecipe {
             0.50
         };
         r.iris_sides = sanitize_iris_sides(r.iris_sides);
+        r.hold_ms = r.hold_ms.clamp(0, 1000);
         r.fx_glitch = clamp_unit(r.fx_glitch);
         r.fx_vhs = clamp_unit(r.fx_vhs);
         r.fx_chromatic = clamp_unit(r.fx_chromatic);
         r.fx_grunge = clamp_unit(r.fx_grunge);
         r.fx_glow = clamp_unit(r.fx_glow);
+        r.fx_anamorphic = clamp_unit(r.fx_anamorphic);
+        r.fx_halftone = clamp_unit(r.fx_halftone);
+        r.fx_particles = clamp_unit(r.fx_particles);
         r.logo_scale = if r.logo_scale.is_finite() {
             r.logo_scale.clamp(0.15, 0.90)
         } else {
-            0.42
+            0.44
         };
         r.logo_glow = clamp_unit(r.logo_glow);
+        r.logo_sheen = clamp_unit(r.logo_sheen);
         r.sfx_volume_db = if r.sfx_volume_db.is_finite() {
             r.sfx_volume_db.clamp(-30.0, 0.0)
         } else {
@@ -268,7 +318,7 @@ impl StingerRecipe {
         } else {
             1.0
         };
-        r.recommended_duration_ms = r.recommended_duration_ms.clamp(300, 2500);
+        r.recommended_duration_ms = r.recommended_duration_ms.clamp(300, 3000);
         if r.tagline.len() > 80 {
             let mut end = 80;
             while !r.tagline.is_char_boundary(end) {

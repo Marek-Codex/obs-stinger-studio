@@ -1,11 +1,11 @@
 //! Deterministic pure-Rust stereo procedural SFX synthesizer, WAV loader & PCM16 encoder.
 
+use crate::easing::compute_hold_window;
 use crate::recipe::{SfxKind, StingerRecipe};
 use std::f32::consts::PI;
 
 #[inline]
 fn next_noise(state: &mut u32) -> f32 {
-    // xorshift32 -> [-1.0, 1.0]
     let mut x = *state;
     x ^= x << 13;
     x ^= x >> 17;
@@ -27,7 +27,7 @@ fn db_to_linear(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
-/// Synthesizes interleaved stereo f32 PCM timed to `recipe.cut_point`.
+/// Synthesizes interleaved stereo f32 PCM timed to the 3-phase `[hold_start, hold_end]` window.
 pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate: u32) -> Vec<f32> {
     let r = recipe.sanitized();
     let sr = sample_rate.clamp(8_000, 192_000);
@@ -54,6 +54,9 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
     let gain = db_to_linear(r.sfx_volume_db);
     let pitch = r.sfx_pitch;
     let cp = r.cut_point;
+    let (hs, he) = compute_hold_window(cp, r.hold_ms, dur);
+    let hold_half = ((he - hs) * 0.5).max(0.0);
+
     let mut out = vec![0.0_f32; frames * 2];
     let mut rng_l = 0x9E37_79B9_u32;
     let mut rng_r = 0x85EB_CA6B_u32;
@@ -63,19 +66,21 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
     let mut hp_r = 0.0_f32;
     let mut phase = 0.0_f32;
     let mut phase2 = 0.0_f32;
+    let mut phase3 = 0.0_f32;
 
     let inv_sr = 1.0 / sr as f32;
     for i in 0..frames {
         let t = i as f32 / (frames.max(2) - 1) as f32;
         let dist = t - cp;
         let abs_d = dist.abs();
-        let fade_edges = (t / 0.04).min(1.0) * ((1.0 - t) / 0.06).min(1.0);
+        let fade_edges = (t / 0.03).min(1.0) * ((1.0 - t) / 0.05).min(1.0);
         let nl = next_noise(&mut rng_l);
         let nr = next_noise(&mut rng_r);
 
         let (sl, sr_sample) = match r.sfx_kind {
             SfxKind::AirWhoosh => {
-                let env = (-(abs_d / 0.24).powi(2)).exp();
+                let width = (0.24 + hold_half * 0.85).clamp(0.20, 0.42);
+                let env = (-(abs_d / width).powi(2)).exp();
                 let cutoff = (0.04 + env * 0.42 * pitch).clamp(0.02, 0.90);
                 lp_l += (nl - lp_l) * cutoff;
                 lp_r += (nr - lp_r) * cutoff;
@@ -84,24 +89,26 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
                 let pan = 0.35 + 0.65 * t;
                 let l = (lp_l - hp_l) * env * (1.15 - pan * 0.45);
                 let r_s = (lp_r - hp_r) * env * (0.70 + pan * 0.45);
-                (l * 1.6, r_s * 1.6)
+                (l * 1.65, r_s * 1.65)
             }
             SfxKind::SubImpact => {
-                let env = if t < cp {
-                    (t / cp).powi(3) * 0.35
+                let hit = hs.min(cp);
+                let env = if t < hit {
+                    (t / hit.max(0.05)).powi(3) * 0.38
                 } else {
-                    (-((t - cp) / 0.22)).exp()
+                    (-((t - hit) / (0.26 + hold_half * 0.6))).exp()
                 };
-                let freq = (if t < cp {
-                    42.0 + 70.0 * (t / cp)
+                let freq = (if t < hit {
+                    42.0 + 75.0 * (t / hit.max(0.05))
                 } else {
-                    118.0 * (-((t - cp) * 6.5)).exp() + 36.0
+                    122.0 * (-((t - hit) * 6.0)).exp() + 34.0
                 }) * pitch;
                 phase += 2.0 * PI * freq * inv_sr;
-                let sub = phase.sin() * 0.85;
-                let crack = if abs_d < 0.05 {
-                    let c_env = (-(abs_d / 0.02).powi(2)).exp();
-                    (nl * 0.5 + nr * 0.5) * c_env * 0.65
+                let sub = phase.sin() * 0.88;
+                let crack_d = (t - hit).abs();
+                let crack = if crack_d < 0.05 {
+                    let c_env = (-(crack_d / 0.018).powi(2)).exp();
+                    (nl * 0.5 + nr * 0.5) * c_env * 0.72
                 } else {
                     0.0
                 };
@@ -109,7 +116,8 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
                 (w, w * 0.98)
             }
             SfxKind::CyberZap => {
-                let env = (-(abs_d / 0.20).powi(2)).exp();
+                let width = (0.20 + hold_half * 0.7).clamp(0.18, 0.38);
+                let env = (-(abs_d / width).powi(2)).exp();
                 let freq = (180.0 + (1.0 - t) * 920.0 + (t * 60.0).sin() * 140.0) * pitch;
                 let mod_f = (freq * 1.5).min(sr as f32 * 0.4);
                 phase += 2.0 * PI * freq * inv_sr;
@@ -125,7 +133,7 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
                 (l, r_s)
             }
             SfxKind::VhsStatic => {
-                let env = (-(abs_d / 0.32).powi(2)).exp();
+                let env = (-(abs_d / (0.32 + hold_half * 0.5)).powi(2)).exp();
                 let crackle = if (i % 197 == 0) || (nl.abs() > 0.96) {
                     nl * 1.2
                 } else {
@@ -134,8 +142,7 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
                 let band_c = (0.28 * pitch).clamp(0.08, 0.85);
                 lp_l += (nl - lp_l) * band_c;
                 lp_r += (nr - lp_r) * band_c;
-                let hum_f = 60.0 * pitch;
-                phase += 2.0 * PI * hum_f * inv_sr;
+                phase += 2.0 * PI * (60.0 * pitch) * inv_sr;
                 let hum = phase.sin() * 0.14;
                 let warble = 0.75 + 0.25 * (t * 28.0).sin();
                 let l = (lp_l * 0.70 + crackle * 0.4 + hum) * env * warble;
@@ -143,41 +150,77 @@ pub fn synthesize_sfx_pcm(recipe: &StingerRecipe, duration_ms: u32, sample_rate:
                 (l, r_s)
             }
             SfxKind::ShutterClack => {
-                // Two mechanical clicks (slam shut + snap open) + metallic resonance.
-                let hit1 = (t - (cp - 0.12).max(0.05)).abs();
-                let hit2 = (t - (cp + 0.10).min(0.95)).abs();
-                let e1 = (-hit1 / 0.018).exp();
-                let e2 = (-hit2 / 0.018).exp();
-                let env = e1 + e2 * 0.85;
+                // Two mechanical bulkhead hits aligned directly to hold_start & hold_end!
+                let hit1 = (t - hs).abs();
+                let hit2 = (t - he).abs();
+                let e1 = (-hit1 / 0.016).exp();
+                let e2 = (-hit2 / 0.016).exp();
+                let env = e1 + e2 * 0.88;
                 let ring_f = 420.0 * pitch;
                 phase += 2.0 * PI * ring_f * inv_sr;
                 phase2 += 2.0 * PI * (ring_f * 2.71) * inv_sr;
                 let tone = (phase.sin() * 0.5 + phase2.sin() * 0.3) * 0.55;
                 let click = (nl * 0.8 + nr * 0.2) * 0.95;
-                let l = (click + tone) * env * 0.75;
-                let r_s = ((nr * 0.8 + nl * 0.2) * 0.95 + tone) * env * 0.75;
+                let l = (click + tone) * env * 0.78;
+                let r_s = ((nr * 0.8 + nl * 0.2) * 0.95 + tone) * env * 0.78;
                 (l, r_s)
             }
             SfxKind::GrungeRumble => {
-                let env = (-(abs_d / 0.36).powi(2)).exp();
+                let env = (-(abs_d / (0.36 + hold_half * 0.5)).powi(2)).exp();
                 lp_l += (nl - lp_l) * (0.018 * pitch).clamp(0.008, 0.08);
                 lp_r += (nr - lp_r) * (0.020 * pitch).clamp(0.008, 0.08);
                 phase += 2.0 * PI * (48.0 * pitch) * inv_sr;
-                let drone = (phase.sin() + (phase * 1.498).sin() * 0.4) * 0.32;
+                let drone = (phase.sin() + (phase * 1.498).sin() * 0.4) * 0.34;
                 let l = (lp_l * 3.8 + drone) * env;
                 let r_s = (lp_r * 3.8 + drone * 0.95) * env;
                 (l, r_s)
             }
             SfxKind::SoftSwish => {
-                let env = (-(abs_d / 0.26).powi(2)).exp().powf(1.4);
+                let width = (0.26 + hold_half * 0.75).clamp(0.22, 0.44);
+                let env = (-(abs_d / width).powi(2)).exp().powf(1.3);
                 let cutoff = (0.03 + env * 0.22 * pitch).clamp(0.02, 0.65);
                 lp_l += (nl - lp_l) * cutoff;
                 lp_r += (nr - lp_r) * cutoff;
-                let shimmer_f = (320.0 + 260.0 * env) * pitch;
-                phase += 2.0 * PI * shimmer_f * inv_sr;
-                let air = phase.sin() * 0.06;
-                let l = (lp_l * 1.15 + air) * env;
-                let r_s = (lp_r * 1.15 - air) * env;
+                phase += 2.0 * PI * ((320.0 + 260.0 * env) * pitch) * inv_sr;
+                let air = phase.sin() * 0.07;
+                let l = (lp_l * 1.2 + air) * env;
+                let r_s = (lp_r * 1.2 - air) * env;
+                (l, r_s)
+            }
+            SfxKind::CrtZap => {
+                // High-voltage CRT flyback whine collapsing into a power snap.
+                let env = (-(abs_d / 0.24).powi(2)).exp();
+                let whine_f = (3200.0 * (-t * 2.4).exp() + 260.0) * pitch;
+                let hum_f = 120.0 * pitch;
+                phase += 2.0 * PI * whine_f.min(sr as f32 * 0.4) * inv_sr;
+                phase2 += 2.0 * PI * hum_f * inv_sr;
+                let snap = (-(t - cp).powi(2) / 0.0005).exp() * (nl * 0.9 + nr * 0.9);
+                let l = (phase.sin() * 0.28 + phase2.sin() * 0.22) * env + snap * 0.65;
+                let r_s = ((phase + 0.4).sin() * 0.28 + phase2.sin() * 0.22) * env + snap * 0.65;
+                (l, r_s)
+            }
+            SfxKind::GlassShatter => {
+                // Crystalline multi-tap resonant chimes + sub thump right at hold_start.
+                let hit = hs.min(cp);
+                let d_hit = t - hit;
+                let burst = if d_hit >= 0.0 {
+                    (-d_hit / 0.16).exp()
+                } else {
+                    (t / hit.max(0.05)).powi(3) * 0.18
+                };
+                phase += 2.0 * PI * (2420.0 * pitch) * inv_sr;
+                phase2 += 2.0 * PI * (3890.0 * pitch) * inv_sr;
+                phase3 += 2.0 * PI * (92.0 * (-d_hit.max(0.0) * 5.0).exp() * pitch + 35.0) * inv_sr;
+                let shimmer = if (0.0..0.35).contains(&d_hit) {
+                    let s_env = (-d_hit / 0.11).exp();
+                    let sparkle =
+                        (phase.sin() * 0.4 + phase2.sin() * 0.35) * (0.5 + 0.5 * nl.abs());
+                    (sparkle + nl * 0.55) * s_env
+                } else {
+                    0.0
+                };
+                let l = shimmer * 0.85 + phase3.sin() * burst * 0.68;
+                let r_s = (shimmer * 0.72 + nr * burst * 0.35) + phase3.sin() * burst * 0.68;
                 (l, r_s)
             }
             SfxKind::None | SfxKind::CustomWav => (0.0, 0.0),
@@ -201,12 +244,12 @@ pub fn encode_wav_pcm16(stereo_pcm: &[f32], sample_rate: u32) -> Vec<u8> {
     buf.extend_from_slice(b"WAVE");
     buf.extend_from_slice(b"fmt ");
     buf.extend_from_slice(&16u32.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
     buf.extend_from_slice(&sample_rate.to_le_bytes());
     buf.extend_from_slice(&byte_rate.to_le_bytes());
-    buf.extend_from_slice(&4u16.to_le_bytes()); // block align
-    buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    buf.extend_from_slice(&4u16.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
     buf.extend_from_slice(b"data");
     buf.extend_from_slice(&data_bytes.to_le_bytes());
     for &s in &stereo_pcm[..frames * 2] {
@@ -273,6 +316,10 @@ pub fn decode_wav_to_stereo_f32(bytes: &[u8], target_sr: u32) -> Option<Vec<f32>
         return None;
     }
 
+    if !matches!((audio_format, bits), (1, 16) | (1, 24) | (3, 32)) {
+        return None;
+    }
+
     let read_sample = |off: usize| -> f32 {
         match (audio_format, bits) {
             (1, 16) => i16::from_le_bytes([data[off], data[off + 1]]) as f32 / 32768.0,
@@ -299,10 +346,6 @@ pub fn decode_wav_to_stereo_f32(bytes: &[u8], target_sr: u32) -> Option<Vec<f32>
             _ => 0.0,
         }
     };
-
-    if !matches!((audio_format, bits), (1, 16) | (1, 24) | (3, 32)) {
-        return None;
-    }
 
     let mut stereo_src = vec![0.0_f32; src_frames * 2];
     for f in 0..src_frames {

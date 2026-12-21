@@ -89,6 +89,7 @@ pub unsafe extern "C" fn stinger_validate_recipe_json(recipe_json: *const c_char
 pub unsafe extern "C" fn stinger_compute_uniforms(
     recipe_json: *const c_char,
     t: f32,
+    duration_ms: u32,
     out: *mut FrameUniforms,
 ) -> bool {
     if out.is_null() {
@@ -96,7 +97,7 @@ pub unsafe extern "C" fn stinger_compute_uniforms(
     }
     let raw = read_cstr(recipe_json).unwrap_or("{}");
     let recipe = StingerRecipe::from_json_lossy(raw);
-    let uniforms = FrameUniforms::compute(&recipe, t);
+    let uniforms = FrameUniforms::compute(&recipe, t, duration_ms);
     unsafe {
         ptr::write(out, uniforms);
     }

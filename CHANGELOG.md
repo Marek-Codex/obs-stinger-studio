@@ -2,6 +2,22 @@
 
 All notable changes to **OBS Stinger Studio** are documented in this file.
 
+## [1.1.0] — 2026-12-21
+
+### Fixed
+- **Critical OBS Transition Registration Bug:** Removed `OBS_SOURCE_AUDIO` from `info.output_flags` on `OBS_SOURCE_TYPE_TRANSITION` (`libobs` automatically injects `OBS_SOURCE_COMPOSITE` and rejects `OBS_SOURCE_AUDIO`, which blocked `Stinger Studio` from appearing in **Scene Transitions → `+`**). `audio_render` continues to run automatically for composite transitions.
+- Added `video_get_color_space` callback delegating to `obs_transition_video_get_color_space`.
+
+### Added
+- **True 3-Phase Broadcast Timing (`In → Hold → Out`):** Duration expanded up to **`3000 ms`** (`300–3000 ms`) with configurable **Logo Hold / Hang Time** (`0–1000 ms`, default `350 ms`, `500–550 ms` on atmospheric logo presets). Logos stay locked at 100% clarity across the entire Hold plateau while Scene A swaps invisibly to Scene B.
+- **4 New GPU Transition Styles (14 total):** *Shatter Glass* (Voronoi cellular burst), *CRT Power Off* (phosphor collapse beam), *Ink Bloom* (6-seed organic splatter), and *Radial Radar* (sweep wipe + HUD rings).
+- **3 New Stackable FX Modifiers (8 total):** *Anamorphic Lens Flare*, *Tech Halftone Grid*, and *Ember Sparks*.
+- **Brand Emblem Frames & Metallic Sheen:** 5 frame styles (*None*, *Minimal Line*, *Tech Brackets*, *Glow Halo*, *Pulse Ring*) plus diagonal metallic sheen sweeping across your logo during the Hold plateau.
+- **2.5D Polish:** Cast drop shadows behind moving edges and 5-tap directional motion blur on *Whip Pan*.
+- **2 New Synth SFX Engines (9 total):** *CRT Zap* (collapsing flyback whine + power snap) and *Glass Shatter* (crystalline chimes + impact thump). *Shutter Clack* impacts now snap directly to `hold_start` and `hold_end`.
+- **4 New Starter Presets (14 total):** *Shatter Strike*, *CRT Shutdown*, *Ink Bloom*, and *Radar Lock* (plus refined durations, hold times & FX on all 10 existing presets).
+- **Upgraded Studio Editor:** `480×270` live preview, live `IN / HOLD / OUT` phase pill, translucent blue Hold plateau highlight band on the timeline scrubber, and packed `float4` shader uniforms.
+
 ## [1.0.0] — 2026-12-21
 
 ### Added
