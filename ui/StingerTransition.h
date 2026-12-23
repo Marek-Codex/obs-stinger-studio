@@ -28,6 +28,9 @@ void stinger_apply_recipe_to_source(obs_source_t *transition, const std::string 
 /// Full path of stinger_studio.effect, or empty if it is missing (implemented in module_entry.cpp).
 std::string stinger_effect_path();
 
+/// True after OBS fires OBS_FRONTEND_EVENT_FINISHED_LOADING (implemented in module_entry.cpp).
+bool stinger_is_frontend_loaded();
+
 /// Opens the Qt6 Stinger Studio Editor (implemented in module_entry.cpp).
 void stinger_open_studio_editor(obs_source_t *focus_transition);
 

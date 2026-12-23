@@ -8,10 +8,27 @@
 #include <QMainWindow>
 #include <QPointer>
 
+#include <atomic>
+
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-stinger-studio", "en-US")
 
 static QPointer<StingerStudioDialog> g_studio_dialog;
+static std::atomic<bool> g_frontend_loaded{false};
+
+bool stinger_is_frontend_loaded()
+{
+    return g_frontend_loaded.load(std::memory_order_acquire);
+}
+
+static void on_stinger_frontend_event(obs_frontend_event event, void *)
+{
+    if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+        g_frontend_loaded.store(true, std::memory_order_release);
+    } else if (event == OBS_FRONTEND_EVENT_EXIT) {
+        g_frontend_loaded.store(false, std::memory_order_release);
+    }
+}
 
 EXPORT const char *obs_module_name(void)
 {
@@ -57,15 +74,18 @@ static void on_tools_menu_clicked(void *)
 
 bool obs_module_load(void)
 {
+    g_frontend_loaded.store(false, std::memory_order_release);
     stinger_register_transition();
-    stinger_shader_warmup_start(stinger_effect_path().c_str());
+    obs_frontend_add_event_callback(on_stinger_frontend_event, nullptr);
     obs_frontend_add_tools_menu_item("Stinger Studio", on_tools_menu_clicked, nullptr);
-    blog(LOG_INFO, "[obs-stinger-studio] Loaded Stinger Studio v1.3.0 (Tools -> Stinger Studio; Scene Transitions -> + -> Stinger Studio)");
+    blog(LOG_INFO, "[obs-stinger-studio] Loaded Stinger Studio v1.3.1 (Tools -> Stinger Studio; Scene Transitions -> + -> Stinger Studio)");
     return true;
 }
 
 void obs_module_unload(void)
 {
+    g_frontend_loaded.store(false, std::memory_order_release);
+    obs_frontend_remove_event_callback(on_stinger_frontend_event, nullptr);
     stinger_shader_warmup_stop();
     if (g_studio_dialog) {
         g_studio_dialog->close_without_asking();

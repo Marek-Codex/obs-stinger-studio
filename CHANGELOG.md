@@ -2,6 +2,12 @@
 
 All notable changes to **OBS Stinger Studio** are documented in this file.
 
+## [1.3.1] — 2026-12-23
+
+### Changed & Fixed
+- **Lazy & async startup:** Removed boot-time secondary D3D11 device creation (shader warm-up now runs only when opening the Stinger Studio Editor), moved stereo SFX synthesis and PNG logo decode/scaling onto a joined worker thread, and scheduled deferred single-style shader prep.
+- **OBS Studio 33+ flattened packaging:** Switched ZIP/installer layout to `obs-stinger-studio\obs-stinger-studio.dll` + `data\` with safe legacy `bin\64bit\` cleanup on upgrade and portable OBS ZIP instructions in `README.md`.
+
 ## [1.3.0] — 2026-12-21
 
 ### Added

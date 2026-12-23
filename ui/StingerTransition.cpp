@@ -13,29 +13,46 @@
 #include <QFontMetrics>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
 #include <QPainter>
 #include <QTimer>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <thread>
 #include <vector>
 
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr int kLogoW = 1100, kLogoH = 860, kMaxW = 1800, kPad = 48, kGap = 40;
+
+struct AsyncBuildJob {
+    uint64_t gen = 0;
+    std::string validated_json;
+    StingerBrandSpec spec;
+    uint32_t dur_ms = 1400;
+    uint32_t sr = 48000;
+};
 
 struct StingerContext {
     obs_source_t *source = nullptr;
+    std::string effect_path;
     StingerRenderer renderer;
     gs_texture_t *brand_tex = nullptr;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
 
+    std::atomic<int> wanted_style_id{-1};
+
     std::mutex data_mutex;
     std::string recipe_json;
+    uint64_t brand_gen = 0;
     QImage pending_brand;
     bool brand_dirty = false;
     bool brand_valid = false;
@@ -50,7 +67,107 @@ struct StingerContext {
     uint32_t sfx_sample_rate = 48000;
     size_t sfx_cursor = 0;
     std::atomic<bool> sfx_playing{false};
+
+    std::mutex worker_mutex;
+    std::condition_variable worker_cv;
+    std::optional<AsyncBuildJob> pending_job;
+    uint64_t latest_gen = 0;
+    bool worker_stop = false;
+    std::thread worker_thread;
 };
+
+// Thread-safe: pure QImage file decode + smooth scaling (no QFont / QFontDatabase).
+static QImage load_and_scale_logo(const QString &logo_path)
+{
+    QImage logo;
+    if (!logo_path.trimmed().isEmpty()) {
+        logo.load(logo_path.trimmed());
+        if (!logo.isNull()) {
+            // Small artwork is scaled up too, so the tagline keeps the same proportion to it.
+            logo = logo.convertToFormat(QImage::Format_ARGB32_Premultiplied)
+                       .scaled(kLogoW, kLogoH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+    }
+    return logo;
+}
+
+// Thread-safe: pads a pre-scaled logo without touching QFont.
+static QImage pad_logo_only_rgba(const QImage &scaled_logo)
+{
+    if (scaled_logo.isNull())
+        return QImage();
+    QImage out(scaled_logo.width() + kPad * 2, scaled_logo.height() + kPad * 2,
+               QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.drawImage(kPad, kPad, scaled_logo);
+    p.end();
+    return out.convertToFormat(QImage::Format_RGBA8888);
+}
+
+// Must run on the Qt GUI thread whenever spec.tagline is non-empty.
+static QImage compose_brand_with_scaled_logo(const QImage &logo, const StingerBrandSpec &spec)
+{
+    const QString tag = spec.tagline.trimmed();
+    if (tag.isEmpty())
+        return pad_logo_only_rgba(logo);
+
+    const ResolvedBrandFont rf = stinger_resolve_brand_font(spec);
+    QFont font(rf.family);
+    font.setPixelSize(logo.isNull() ? 220 : 128);
+    // Single-weight downloaded TTF/OTF files already carry their real stroke weight; avoid faux-bold smudge.
+    if (!rf.loaded_from_file)
+        font.setWeight(rf.family == "Segoe UI Variable Display" ? QFont::Black : QFont::Bold);
+    font.setLetterSpacing(QFont::PercentageSpacing, std::clamp(spec.tagline_spacing, 90.0, 145.0));
+
+    auto measure_w = [&tag](const QFont &f) {
+        const QFontMetrics fm(f);
+        return std::max(fm.horizontalAdvance(tag), fm.boundingRect(tag).width()) + 48;
+    };
+    int text_w = measure_w(font);
+    if (text_w > kMaxW - kPad * 2) {
+        font.setPixelSize(std::max(24, font.pixelSize() * (kMaxW - kPad * 2) / text_w));
+        text_w = measure_w(font);
+    }
+    const int text_h = QFontMetrics(font).height() + 24;
+    const int gap = !logo.isNull() ? kGap : 0;
+
+    QImage out(std::max(logo.width(), text_w) + kPad * 2, logo.height() + gap + text_h + kPad * 2,
+               QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+    if (!logo.isNull())
+        p.drawImage((out.width() - logo.width()) / 2, kPad, logo);
+
+    const QRect r(0, kPad + logo.height() + gap, out.width(), text_h);
+    p.setFont(font);
+    const QString style = spec.tagline_style.trimmed().toLower();
+    if (style == "solid_white") {
+        p.setPen(QColor("#FFFFFF"));
+    } else if (style == "accent") {
+        p.setPen(QColor(spec.accent_color.isEmpty() ? "#3CA0FF" : spec.accent_color));
+    } else if (style == "accent_gradient") {
+        const QColor ac(spec.accent_color.isEmpty() ? "#3CA0FF" : spec.accent_color);
+        QLinearGradient grad(0, r.top() + text_h * 0.15, 0, r.bottom() - text_h * 0.15);
+        grad.setColorAt(0.0, QColor("#FFFFFF"));
+        grad.setColorAt(0.45, ac.lighter(135));
+        grad.setColorAt(1.0, ac);
+        p.setPen(QPen(QBrush(grad), 1));
+    } else if (style == "custom") {
+        p.setPen(QColor(spec.tagline_color.isEmpty() ? "#FFFFFF" : spec.tagline_color));
+    } else {
+        QLinearGradient face(0, r.top() + text_h * 0.2, 0, r.bottom() - text_h * 0.15);
+        face.setColorAt(0.0, QColor("#FFFFFF"));
+        face.setColorAt(0.52, QColor("#E3E7EE"));
+        face.setColorAt(0.54, QColor("#BFC6D2"));
+        face.setColorAt(1.0, QColor("#F1F3F7"));
+        p.setPen(QPen(QBrush(face), 1));
+    }
+    p.drawText(r, Qt::AlignCenter, tag);
+    p.end();
+    return out.convertToFormat(QImage::Format_RGBA8888);
+}
 
 static std::string take_rust_string(char *ptr)
 {
@@ -95,12 +212,102 @@ static float mix_b_cb(void *data, float t)
     return std::sin(t * kPi * 0.5f);
 }
 
-static void init_graphics(StingerContext *ctx)
+static void worker_loop(StingerContext *ctx)
 {
-    const std::string effect_path = stinger_effect_path();
-    obs_enter_graphics();
-    ctx->renderer.load(effect_path.empty() ? nullptr : effect_path.c_str());
-    obs_leave_graphics();
+    for (;;) {
+        AsyncBuildJob job;
+        {
+            std::unique_lock<std::mutex> lk(ctx->worker_mutex);
+            ctx->worker_cv.wait(lk, [ctx] { return ctx->worker_stop || ctx->pending_job.has_value(); });
+            if (ctx->worker_stop)
+                return;
+            job = std::move(*ctx->pending_job);
+            ctx->pending_job.reset();
+        }
+
+        // 1) Synthesize stereo SFX PCM off the UI thread.
+        size_t frames = 0;
+        float *pcm_ptr =
+            stinger_synthesize_sfx_pcm(job.validated_json.c_str(), job.dur_ms, job.sr, &frames);
+        std::vector<float> pcm;
+        if (pcm_ptr && frames > 0) {
+            pcm.assign(pcm_ptr, pcm_ptr + frames * 2);
+            stinger_free_pcm(pcm_ptr, frames * 2);
+        }
+        {
+            std::lock_guard<std::mutex> wlk(ctx->worker_mutex);
+            if (ctx->worker_stop)
+                return;
+            if (job.gen == ctx->latest_gen) {
+                std::lock_guard<std::mutex> slk(ctx->sfx_mutex);
+                ctx->sfx_pcm = std::move(pcm);
+                ctx->sfx_sample_rate = job.sr;
+                ctx->sfx_cursor = 0;
+            }
+        }
+
+        // 2) Decode & smooth-scale logo artwork off the UI thread (handles slow network drives like Y:/).
+        QImage scaled_logo = load_and_scale_logo(job.spec.logo_path);
+        {
+            std::lock_guard<std::mutex> wlk(ctx->worker_mutex);
+            if (ctx->worker_stop)
+                return;
+            if (job.gen != ctx->latest_gen)
+                continue;
+        }
+
+        if (job.spec.tagline.trimmed().isEmpty()) {
+            QImage brand = pad_logo_only_rgba(scaled_logo);
+            std::lock_guard<std::mutex> dlk(ctx->data_mutex);
+            if (job.gen >= ctx->brand_gen) {
+                ctx->brand_gen = job.gen;
+                ctx->pending_brand = std::move(brand);
+                ctx->brand_dirty = true;
+            }
+        } else if (qApp) {
+            std::weak_ptr<std::atomic<bool>> weak_alive = ctx->alive;
+            QMetaObject::invokeMethod(
+                qApp,
+                [ctx, weak_alive, gen = job.gen, scaled_logo = std::move(scaled_logo),
+                 spec = std::move(job.spec)]() {
+                    auto alive = weak_alive.lock();
+                    if (!alive || !alive->load(std::memory_order_acquire))
+                        return;
+                    QImage brand = compose_brand_with_scaled_logo(scaled_logo, spec);
+                    {
+                        std::lock_guard<std::mutex> dlk(ctx->data_mutex);
+                        if (gen >= ctx->brand_gen) {
+                            ctx->brand_gen = gen;
+                            ctx->pending_brand = std::move(brand);
+                            ctx->brand_dirty = true;
+                        }
+                    }
+                    // If a recipe references an uncached Google Font, fetch it asynchronously and hot-swap once ready.
+                    if (spec.font_source == "google" && !spec.font_family.trimmed().isEmpty() &&
+                        !stinger_is_google_font_cached(spec.font_family)) {
+                        stinger_ensure_google_font_async(
+                            spec.font_family, 700, qApp,
+                            [ctx, weak_alive, gen, scaled_logo, spec](QString, QString cached_path,
+                                                                      QString err) {
+                                auto alive2 = weak_alive.lock();
+                                if (!alive2 || !alive2->load(std::memory_order_acquire) ||
+                                    !err.isEmpty())
+                                    return;
+                                StingerBrandSpec updated = spec;
+                                updated.font_path = cached_path;
+                                QImage fresh = compose_brand_with_scaled_logo(scaled_logo, updated);
+                                std::lock_guard<std::mutex> dlk(ctx->data_mutex);
+                                if (gen >= ctx->brand_gen) {
+                                    ctx->brand_gen = gen;
+                                    ctx->pending_brand = std::move(fresh);
+                                    ctx->brand_dirty = true;
+                                }
+                            });
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    }
 }
 
 static void sync_brand_texture_on_gfx(StingerContext *ctx)
@@ -157,38 +364,33 @@ static void stinger_update(void *data, obs_data_t *settings)
     ctx->cut_point.store(std::clamp(cp, 0.25f, 0.75f), std::memory_order_relaxed);
     ctx->duration_ms.store(dur_ms, std::memory_order_relaxed);
 
-    StingerFrameUniforms uf{};
-    if (stinger_compute_uniforms(validated.c_str(), 0.0f, dur_ms, &uf)) {
-        obs_enter_graphics();
-        ctx->renderer.prepare(uf.style_id);
-        obs_leave_graphics();
-    }
-
-    QImage brand = stinger_build_brand_image(spec);
     {
         std::lock_guard<std::mutex> lk(ctx->data_mutex);
         ctx->recipe_json = validated;
-        ctx->pending_brand = std::move(brand);
-        ctx->brand_dirty = true;
     }
 
-    // If a recipe references an uncached Google Font, fetch it asynchronously and hot-swap once ready.
-    if (qApp && !spec.tagline.trimmed().isEmpty() && spec.font_source == "google" &&
-        !spec.font_family.trimmed().isEmpty() && !stinger_is_google_font_cached(spec.font_family)) {
-        std::weak_ptr<std::atomic<bool>> weak_alive = ctx->alive;
-        stinger_ensure_google_font_async(
-            spec.font_family, 700, qApp,
-            [ctx, weak_alive, spec](QString, QString cached_path, QString err) {
+    // Schedule single-style shader prep lazily so startup never blocks on D3D11 compilation.
+    StingerFrameUniforms uf{};
+    if (stinger_compute_uniforms(validated.c_str(), 0.0f, dur_ms, &uf) &&
+        uf.style_id < StingerRenderer::kStyles) {
+        ctx->wanted_style_id.store(static_cast<int>(uf.style_id), std::memory_order_release);
+        if (qApp) {
+            std::weak_ptr<std::atomic<bool>> weak_alive = ctx->alive;
+            const int delay_ms = stinger_is_frontend_loaded() ? 80 : 1500;
+            QTimer::singleShot(delay_ms, qApp, [ctx, weak_alive]() {
                 auto alive = weak_alive.lock();
-                if (!alive || !alive->load(std::memory_order_acquire) || !err.isEmpty())
+                if (!alive || !alive->load(std::memory_order_acquire))
                     return;
-                StingerBrandSpec updated = spec;
-                updated.font_path = cached_path;
-                QImage fresh = stinger_build_brand_image(updated);
-                std::lock_guard<std::mutex> lk(ctx->data_mutex);
-                ctx->pending_brand = std::move(fresh);
-                ctx->brand_dirty = true;
+                const int sid = ctx->wanted_style_id.load(std::memory_order_acquire);
+                if (sid < 0)
+                    return;
+                obs_enter_graphics();
+                if (!ctx->renderer.ready() && !ctx->effect_path.empty())
+                    ctx->renderer.load(ctx->effect_path.c_str());
+                ctx->renderer.prepare(static_cast<uint32_t>(sid));
+                obs_leave_graphics();
             });
+        }
     }
 
     uint32_t sr = 48000;
@@ -196,26 +398,21 @@ static void stinger_update(void *data, obs_data_t *settings)
     if (obs_get_audio_info(&oai) && oai.samples_per_sec >= 8000) {
         sr = oai.samples_per_sec;
     }
-    size_t frames = 0;
-    float *pcm_ptr = stinger_synthesize_sfx_pcm(validated.c_str(), dur_ms, sr, &frames);
-    std::vector<float> pcm;
-    if (pcm_ptr && frames > 0) {
-        pcm.assign(pcm_ptr, pcm_ptr + frames * 2);
-        stinger_free_pcm(pcm_ptr, frames * 2);
-    }
+
     {
-        std::lock_guard<std::mutex> lk(ctx->sfx_mutex);
-        ctx->sfx_pcm = std::move(pcm);
-        ctx->sfx_sample_rate = sr;
-        ctx->sfx_cursor = 0;
+        std::lock_guard<std::mutex> wlk(ctx->worker_mutex);
+        const uint64_t gen = ++ctx->latest_gen;
+        ctx->pending_job = AsyncBuildJob{gen, validated, spec, dur_ms, sr};
     }
+    ctx->worker_cv.notify_one();
 }
 
 static void *stinger_create(obs_data_t *settings, obs_source_t *source)
 {
     auto *ctx = new StingerContext();
     ctx->source = source;
-    init_graphics(ctx);
+    ctx->effect_path = stinger_effect_path();
+    ctx->worker_thread = std::thread(worker_loop, ctx);
     stinger_update(ctx, settings);
     return ctx;
 }
@@ -224,6 +421,15 @@ static void stinger_destroy(void *data)
 {
     auto *ctx = static_cast<StingerContext *>(data);
     ctx->alive->store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> wlk(ctx->worker_mutex);
+        ctx->worker_stop = true;
+        ctx->pending_job.reset();
+    }
+    ctx->worker_cv.notify_all();
+    if (ctx->worker_thread.joinable())
+        ctx->worker_thread.join();
+
     obs_enter_graphics();
     if (ctx->brand_tex)
         gs_texture_destroy(ctx->brand_tex);
@@ -259,6 +465,8 @@ static void stinger_callback(void *data, gs_texture_t *a, gs_texture_t *b, float
                              uint32_t cy)
 {
     auto *ctx = static_cast<StingerContext *>(data);
+    if (!ctx->renderer.ready() && !ctx->effect_path.empty())
+        ctx->renderer.load(ctx->effect_path.c_str());
     sync_brand_texture_on_gfx(ctx);
 
     std::string recipe;
@@ -405,78 +613,10 @@ StingerBrandSpec stinger_brand_spec_from_json(const QJsonObject &obj)
 
 QImage stinger_build_brand_image(const StingerBrandSpec &spec)
 {
-    // Large enough to stay sharp on a 4K canvas at typical emblem sizes.
-    constexpr int kLogoW = 1100, kLogoH = 860, kMaxW = 1800, kPad = 48, kGap = 40;
-
-    QImage logo;
-    if (!spec.logo_path.trimmed().isEmpty()) {
-        logo.load(spec.logo_path.trimmed());
-        if (!logo.isNull()) {
-            // Small artwork is scaled up too, so the tagline keeps the same proportion to it.
-            logo = logo.convertToFormat(QImage::Format_ARGB32_Premultiplied)
-                       .scaled(kLogoW, kLogoH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-    }
-    const QString tag = spec.tagline.trimmed();
-    if (logo.isNull() && tag.isEmpty())
+    const QImage logo = load_and_scale_logo(spec.logo_path);
+    if (logo.isNull() && spec.tagline.trimmed().isEmpty())
         return QImage();
-
-    const ResolvedBrandFont rf = stinger_resolve_brand_font(spec);
-    QFont font(rf.family);
-    font.setPixelSize(logo.isNull() ? 220 : 128);
-    // Single-weight downloaded TTF/OTF files already carry their real stroke weight; avoid faux-bold smudge.
-    if (!rf.loaded_from_file)
-        font.setWeight(rf.family == "Segoe UI Variable Display" ? QFont::Black : QFont::Bold);
-    font.setLetterSpacing(QFont::PercentageSpacing, std::clamp(spec.tagline_spacing, 90.0, 145.0));
-
-    auto measure_w = [&tag](const QFont &f) {
-        const QFontMetrics fm(f);
-        return std::max(fm.horizontalAdvance(tag), fm.boundingRect(tag).width()) + 48;
-    };
-    int text_w = tag.isEmpty() ? 0 : measure_w(font);
-    if (text_w > kMaxW - kPad * 2) {
-        font.setPixelSize(std::max(24, font.pixelSize() * (kMaxW - kPad * 2) / text_w));
-        text_w = measure_w(font);
-    }
-    const int text_h = tag.isEmpty() ? 0 : (QFontMetrics(font).height() + 24);
-    const int gap = (!logo.isNull() && !tag.isEmpty()) ? kGap : 0;
-
-    QImage out(std::max(logo.width(), text_w) + kPad * 2, logo.height() + gap + text_h + kPad * 2,
-               QImage::Format_ARGB32_Premultiplied);
-    out.fill(Qt::transparent);
-    QPainter p(&out);
-    p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
-    if (!logo.isNull())
-        p.drawImage((out.width() - logo.width()) / 2, kPad, logo);
-    if (!tag.isEmpty()) {
-        const QRect r(0, kPad + logo.height() + gap, out.width(), text_h);
-        p.setFont(font);
-        const QString style = spec.tagline_style.trimmed().toLower();
-        if (style == "solid_white") {
-            p.setPen(QColor("#FFFFFF"));
-        } else if (style == "accent") {
-            p.setPen(QColor(spec.accent_color.isEmpty() ? "#3CA0FF" : spec.accent_color));
-        } else if (style == "accent_gradient") {
-            const QColor ac(spec.accent_color.isEmpty() ? "#3CA0FF" : spec.accent_color);
-            QLinearGradient grad(0, r.top() + text_h * 0.15, 0, r.bottom() - text_h * 0.15);
-            grad.setColorAt(0.0, QColor("#FFFFFF"));
-            grad.setColorAt(0.45, ac.lighter(135));
-            grad.setColorAt(1.0, ac);
-            p.setPen(QPen(QBrush(grad), 1));
-        } else if (style == "custom") {
-            p.setPen(QColor(spec.tagline_color.isEmpty() ? "#FFFFFF" : spec.tagline_color));
-        } else {
-            QLinearGradient face(0, r.top() + text_h * 0.2, 0, r.bottom() - text_h * 0.15);
-            face.setColorAt(0.0, QColor("#FFFFFF"));
-            face.setColorAt(0.52, QColor("#E3E7EE"));
-            face.setColorAt(0.54, QColor("#BFC6D2"));
-            face.setColorAt(1.0, QColor("#F1F3F7"));
-            p.setPen(QPen(QBrush(face), 1));
-        }
-        p.drawText(r, Qt::AlignCenter, tag);
-    }
-    p.end();
-    return out.convertToFormat(QImage::Format_RGBA8888);
+    return compose_brand_with_scaled_logo(logo, spec);
 }
 
 QImage stinger_build_brand_image(const QString &logo_path, const QString &tagline)

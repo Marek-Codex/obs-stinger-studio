@@ -29,7 +29,8 @@ Traditional video stingers are bulky, locked to one resolution/FPS, and force yo
 
 ## Quick Start
 
-1. **Install:** Download **the latest `obs-stinger-studio-…-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/obs-stinger-studio/releases), close OBS Studio, and run it *(or extract the portable zip to `C:\ProgramData\obs-studio\plugins\`)*.
+1. **Install:** Download **the latest `obs-stinger-studio-…-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/obs-stinger-studio/releases), close OBS Studio, and run it.
+   - Or use the portable `.zip`: extract `obs-stinger-studio` (`obs-stinger-studio.dll` + `data\`) into `C:\ProgramData\obs-studio\plugins\` for standard Windows OBS, or into `<OBS root>\plugins\` for **Portable OBS (`portable_mode` / `--portable`)** *(which ignores `ProgramData`)*. If upgrading via ZIP from an older release, delete any legacy `obs-stinger-studio\bin\64bit\` folder after extracting.
 2. **Add a Transition:** In OBS Studio's **Scene Transitions** dock, click **`+`** → **`Stinger Studio`**.
 3. **Design It:** Click **`Open Stinger Studio Editor...`** in its Properties *(or open **`Tools → Stinger Studio`**)*.
 4. Pick a starter preset, adjust style, effects, colours, logo and sound with the live preview, and click **Apply to OBS**.
